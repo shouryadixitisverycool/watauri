@@ -1,6 +1,7 @@
+import { memo } from "react";
 import { SmileyIcon } from "@phosphor-icons/react";
 
-export default function Reaction({
+const Reaction = memo(function Reaction({
   isSentFromUser,
   isOpen,
   messageId,
@@ -39,4 +40,6 @@ export default function Reaction({
       </button>
     </div>
   );
-}
+});
+
+export default Reaction;

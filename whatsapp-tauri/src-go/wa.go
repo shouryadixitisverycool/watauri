@@ -83,19 +83,36 @@ func newWAManager(store *UserDataStore) (*WAManager, error) {
 			wa.qrCode = dataURL
 			wa.status = "connecting"
 			wa.mu.Unlock()
+			if eventBus != nil {
+				eventBus.Publish("auth", map[string]string{"status": "connecting", "qr": dataURL})
+			}
 			log.Println("[wa] New QR Code generated")
 		case *events.Connected:
 			wa.mu.Lock()
 			wa.status = "connected"
 			wa.mu.Unlock()
+			invalidateHTTPCache()
+			if eventBus != nil {
+				eventBus.Publish("auth", map[string]string{"status": "connected"})
+			}
 			log.Println("[wa] Connected to Whatsapp")
+			go warmBootstrapCache()
 			go wa.SyncGroups(context.Background())
 			go wa.SyncContacts(context.Background())
 		case *events.Disconnected:
 			wa.mu.Lock()
-			wa.status = "unauthenticated"
+			hasDevice := wa.client != nil && wa.client.Store != nil && wa.client.Store.ID != nil
+			if hasDevice {
+				wa.status = "connecting"
+			} else {
+				wa.status = "unauthenticated"
+			}
+			nextStatus := wa.status
 			wa.mu.Unlock()
-			log.Println("[wa] Disconnected from WhatsApp")
+			if eventBus != nil && nextStatus == "unauthenticated" {
+				eventBus.Publish("auth", map[string]string{"status": "unauthenticated"})
+			}
+			log.Printf("[wa] Disconnected from WhatsApp (status=%s)", nextStatus)
 		case *events.Message:
 			if wa.store == nil {
 				log.Println("[wa] Skipping message: store is nil")
@@ -103,16 +120,17 @@ func newWAManager(store *UserDataStore) (*WAManager, error) {
 			}
 
 			chatJID := v.Info.Chat.String()
-			canonicalChatJID, err := wa.store.CanonicalDirectChatJID(chatJID)
-			if err != nil {
-				log.Printf("[wa] Failed to canonicalize chat %s: %v", chatJID, err)
-				break
+			canonicalChatJID := chatJID
+			if v.Info.Chat.Server != types.GroupServer {
+				var err error
+				canonicalChatJID, err = wa.store.CanonicalDirectChatJID(chatJID)
+				if err != nil {
+					log.Printf("[wa] Failed to canonicalize chat %s: %v", chatJID, err)
+					break
+				}
 			}
-			placeholder := Chat{
-				ID: canonicalChatJID,
-			}
-			if err := wa.store.UpsertChat(placeholder); err != nil {
-				log.Printf("[wa] Failed to upsert placeholder chat %s: %v", canonicalChatJID, err)
+			if err := wa.store.EnsureChatExists(canonicalChatJID, v.Info.Chat.Server == types.GroupServer); err != nil {
+				log.Printf("[wa] Failed to ensure chat %s: %v", canonicalChatJID, err)
 				break
 			}
 			wa.storeMessageEvent(v, "live")
@@ -128,7 +146,9 @@ func newWAManager(store *UserDataStore) (*WAManager, error) {
 				}
 			}
 		case *events.Presence:
-			log.Printf("[wa] Event: presence from=%s unavailable=%v lastSeen=%v", v.From, v.Unavailable, v.LastSeen)
+			if debugPerfLog {
+				log.Printf("[wa] Event: presence from=%s unavailable=%v lastSeen=%v", v.From, v.Unavailable, v.LastSeen)
+			}
 		case *events.HistorySync:
 			if wa.store == nil {
 				log.Println("[wa] Skipping history sync: store is nil")
@@ -142,23 +162,22 @@ func newWAManager(store *UserDataStore) (*WAManager, error) {
 			}
 			dumpHistorySync(data)
 
-			pushnamesStored := 0
-			inlineContactsStored := 0
+			pushBatch := make([]User, 0, len(data.GetPushnames()))
 			for _, push := range data.GetPushnames() {
 				jid := push.GetID()
-				pushName := push.GetPushname()
 				if jid == "" {
 					continue
 				}
-				if err := wa.store.UpsertContact(User{
+				pushBatch = append(pushBatch, User{
 					ID:       jid,
-					PushName: pushName,
-				}); err != nil {
-					log.Printf("[wa] failed to upsert history pushname %s: %v", jid, err)
-					continue
-				}
-				pushnamesStored++
+					PushName: push.GetPushname(),
+				})
 			}
+			pushnamesStored, err := wa.store.UpsertContactsBatch(pushBatch)
+			if err != nil {
+				log.Printf("[wa] failed to batch upsert history pushnames: %v", err)
+			}
+			inlineContactsStored := 0
 
 			conversationsSeen := len(data.GetConversations())
 			conversationsStored := 0
@@ -259,6 +278,9 @@ func newWAManager(store *UserDataStore) (*WAManager, error) {
 					}
 				}
 			}
+			if eventBus != nil && (conversationsStored > 0 || messagesStored > 0) {
+				eventBus.Publish("chats_updated", map[string]int{"conversations": conversationsStored, "messages": messagesStored})
+			}
 			go wa.SyncContacts(context.Background())
 			log.Printf("[wa] historySync done type=%v chunk=%d progress=%d conversationsSeen=%d conversationsStored=%d conversationsSkipped=%d messagesSeen=%d messagesStored=%d messagesSkipped=%d",
 				data.GetSyncType(), data.GetChunkOrder(), data.GetProgress(), conversationsSeen, conversationsStored, conversationsSkipped, messagesSeen, messagesStored, messagesSkipped)
@@ -275,6 +297,9 @@ func newWAManager(store *UserDataStore) (*WAManager, error) {
 			wa.status = "unauthenticated"
 			wa.qrCode = ""
 			wa.mu.Unlock()
+			if eventBus != nil {
+				eventBus.Publish("auth", map[string]string{"status": "unauthenticated"})
+			}
 			log.Println("[wa] Logged out (session revoked)")
 		default:
 			log.Printf("[wa] Event: unhandled type=%T", evt)
@@ -384,7 +409,11 @@ func (wa *WAManager) storeMessageEvent(evt *events.Message, source string) bool 
 		MediaType: mediaType,
 		IsFromMe:  evt.Info.IsFromMe,
 	}
-	if err := wa.store.InsertMessage(ourMsg); err != nil {
+	opts := InsertMessageOptions{
+		SkipUnreadIncrement: source == "history",
+		SuppressSSE:         source == "history",
+	}
+	if err := wa.store.InsertMessageWithOptions(ourMsg, opts); err != nil {
 		log.Printf("[wa] Failed to store message %s: %v", evt.Info.ID, err)
 		return false
 	}
@@ -421,16 +450,25 @@ func (wa *WAManager) StartPairing() {
 				wa.mu.Lock()
 				wa.qrCode = dataURL
 				wa.mu.Unlock()
+				if eventBus != nil {
+					eventBus.Publish("auth", map[string]string{"status": "connecting", "qr": dataURL})
+				}
 			case "success":
 				wa.mu.Lock()
 				wa.status = "connected"
 				wa.mu.Unlock()
+				if eventBus != nil {
+					eventBus.Publish("auth", map[string]string{"status": "connected"})
+				}
 				go wa.SyncContacts(context.Background())
 			case "timeout":
 				wa.mu.Lock()
 				wa.status = "unauthenticated"
 				wa.qrCode = ""
 				wa.mu.Unlock()
+				if eventBus != nil {
+					eventBus.Publish("auth", map[string]string{"status": "unauthenticated"})
+				}
 			case "err-scanned-without-multidevice":
 				log.Println("[wa] Phone doesn't have multidevice enabled")
 			case whatsmeow.QRChannelEventError:
@@ -480,9 +518,7 @@ func (wa *WAManager) SyncContacts(ctx context.Context) {
 		log.Printf("[wa] Failed to load contacts from whatsmeow store : %v", err)
 		return
 	}
-	stored := 0
-	skipped := 0
-
+	batch := make([]User, 0, len(contacts))
 	for jid, info := range contacts {
 		name := info.FullName
 		if name == "" {
@@ -491,18 +527,17 @@ func (wa *WAManager) SyncContacts(ctx context.Context) {
 		if name == "" {
 			name = info.BusinessName
 		}
-		if err := store.UpsertContact(User{
+		batch = append(batch, User{
 			ID:       jid.String(),
 			Name:     name,
 			PushName: info.PushName,
-		}); err != nil {
-			log.Printf("[wa] Failed to upsert synced contact %s: %v", jid, err)
-			skipped++
-			continue
-
-		}
-		stored++
+		})
 	}
+	stored, err := store.UpsertContactsBatch(batch)
+	if err != nil {
+		log.Printf("[wa] Failed to batch upsert synced contacts: %v", err)
+	}
+	skipped := len(batch) - stored
 	log.Printf("[wa] Contact sync complete: stored = %d, skipped = %d, total = %d (%v)", stored, skipped, len(contacts), time.Since(start))
 }
 
@@ -610,6 +645,9 @@ func (wa *WAManager) SyncGroups(ctx context.Context) {
 		}
 	}
 
+	if eventBus != nil && groupsStored > 0 {
+		eventBus.Publish("chats_updated", map[string]int{"groups": groupsStored})
+	}
 	log.Printf("[wa] Group sync complete: groups=%d skipped=%d participants=%d total=%d", groupsStored, groupsSkipped, participantsStored, len(groups))
 }
 
@@ -641,15 +679,24 @@ func (wa *WAManager) SendText(ctx context.Context, chatID, text string) (Message
 		Status:    "pending",
 		IsFromMe:  true,
 	}
-	if err := wa.store.InsertMessage(message); err != nil {
+	if err := wa.store.InsertMessageWithOptions(message, InsertMessageOptions{SuppressSSE: true}); err != nil {
 		return Message{}, fmt.Errorf("%w: %v", errPersistMessage, err)
 	}
 	if _, err := client.SendMessage(ctx, to, &waE2E.Message{Conversation: proto.String(text)}, whatsmeow.SendRequestExtra{ID: id}); err != nil {
+		_ = wa.store.DeleteMessage(message.ID, chatID)
 		return Message{}, fmt.Errorf("failed to send message: %w", err)
 	}
 	message.Status = "sent"
 	if err := wa.store.UpdateMessageStatus([]string{message.ID}, message.Status); err != nil {
 		return Message{}, fmt.Errorf("%w: %v", errPersistMessage, err)
+	}
+	if eventBus != nil && eventBus.SubscriberCount() > 0 {
+		rev, _ := wa.store.ChatRevision(chatID)
+		eventBus.Publish("message", map[string]any{
+			"chatId":       chatID,
+			"message":      message,
+			"latestCursor": latestRevisionCursor(rev),
+		})
 	}
 	return message, nil
 }
@@ -713,6 +760,10 @@ func (wa *WAManager) Logout() error {
 	wa.status = "unauthenticated"
 	wa.qrCode = ""
 	wa.mu.Unlock()
+	invalidateHTTPCache()
+	if eventBus != nil {
+		eventBus.Publish("auth", map[string]string{"status": "unauthenticated"})
+	}
 	return err
 }
 
@@ -724,4 +775,8 @@ func (wa *WAManager) ResetSession() {
 	wa.status = "unauthenticated"
 	wa.qrCode = ""
 	wa.mu.Unlock()
+	invalidateHTTPCache()
+	if eventBus != nil {
+		eventBus.Publish("auth", map[string]string{"status": "unauthenticated"})
+	}
 }

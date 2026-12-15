@@ -4,14 +4,14 @@ import {
   UsersThreeIcon,
   XIcon,
 } from "@phosphor-icons/react";
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import TooltipWrapper from "../tooltip-wrapper";
 import { useNewChat } from "@/app/hooks/use-new-chat";
 import { useChats } from "@/app/hooks/use-chats";
 import { Chat, Filters } from "@/app/context/chats-provider";
 import Profile from "../profile";
 import { useContacts } from "@/app/hooks/use-contacts";
-import { useCurrentChat } from "@/app/hooks/use-current-chat";
+import { useCurrentChatSelection } from "@/app/hooks/use-current-chat";
 import { formatTime, getDisplayNameFromJid, isPhonePlaceholder } from "@/app/utils";
 import MessageStatusIcon from "../message-status-icon";
 import { useProfile } from "@/app/hooks/use-profile";
@@ -21,7 +21,7 @@ const unreadCountFormatter = new Intl.NumberFormat("en", {
   notation: "compact",
   maximumFractionDigits: 1,
 });
-const CHAT_PAGE_SIZE = 50;
+const CHAT_PAGE_SIZE = 20;
 
 const headerMenuItems: ReadonlyArray<{
   label: string;
@@ -46,6 +46,7 @@ type ChatRowProps = {
   typingMatchesLastSender: boolean;
   blueTickEnabled: boolean;
   loadCurrentChat: (chat: { chatId: string; page: number; unreadCount: number }) => void;
+  prefetchChat: (chatId: string) => void;
 };
 
 const ChatRow = memo(function ChatRow({
@@ -57,6 +58,7 @@ const ChatRow = memo(function ChatRow({
   typingMatchesLastSender,
   blueTickEnabled,
   loadCurrentChat,
+  prefetchChat,
 }: ChatRowProps) {
   const lastMessage = chat.messages[chat.messages.length - 1];
   const metaMessage = lastMessage
@@ -69,11 +71,16 @@ const ChatRow = memo(function ChatRow({
 
   return (
     <button
-      onClick={() => loadCurrentChat({
-        chatId: chat.id,
-        page: 0,
-        unreadCount: chat.unreadCount,
-      })}
+      onPointerEnter={() => prefetchChat(chat.id)}
+      onPointerDown={() => prefetchChat(chat.id)}
+      onFocus={() => prefetchChat(chat.id)}
+      onClick={() =>
+        loadCurrentChat({
+          chatId: chat.id,
+          page: 0,
+          unreadCount: chat.unreadCount,
+        })
+      }
       className={`outline-none flex items-center text-left w-full gap-4 p-2.5 hover:bg-white/10 rounded-xl cursor-pointer ${
         isCurrent ? "bg-white/10" : ""
       }`}
@@ -153,26 +160,41 @@ const ChatList = memo(function ChatList({
   chats,
   search,
   isLoading,
+  hasMore,
+  isServerFiltered,
   error,
-  getContact,
   currentChatId,
   typingContactId,
   blueTickEnabled,
   loadCurrentChat,
+  prefetchChat,
+  loadMoreChats,
 }: {
   chats: Chat[];
   search: string;
   isLoading: boolean;
+  hasMore: boolean;
+  isServerFiltered: boolean;
   error: string | null;
-  getContact: ReturnType<typeof useContacts>["getContact"];
   currentChatId: string | null;
   typingContactId?: string;
   blueTickEnabled: boolean;
   loadCurrentChat: ChatRowProps["loadCurrentChat"];
+  prefetchChat: ChatRowProps["prefetchChat"];
+  loadMoreChats: () => void;
 }) {
   const [pagination, setPagination] = useState({ search, count: CHAT_PAGE_SIZE });
 
-  if (isLoading) {
+  const normalizedSearch = search.toLowerCase();
+  const matchingChats = useMemo(() => {
+    if (!normalizedSearch || isServerFiltered) return chats;
+    return chats.filter((chat) => {
+      const name = chat.displayName || chat.groupName || getDisplayNameFromJid(chat.id);
+      return name.toLowerCase().includes(normalizedSearch);
+    });
+  }, [chats, normalizedSearch, isServerFiltered]);
+
+  if (isLoading && chats.length === 0) {
     return (
       <div className="w-full h-full flex justify-center items-center text-white/50">
         Loading...
@@ -180,7 +202,7 @@ const ChatList = memo(function ChatList({
     );
   }
 
-  if (error) {
+  if (error && chats.length === 0) {
     return (
       <div className="w-full h-full flex justify-center items-center text-red-300 text-sm text-center px-4">
         {error}
@@ -189,47 +211,38 @@ const ChatList = memo(function ChatList({
   }
 
   const visibleCount = pagination.search === search ? pagination.count : CHAT_PAGE_SIZE;
-  const normalizedSearch = search.toLowerCase();
-  const getChatName = (chat: Chat) => {
-    const contactId = typeof chat.contactId === "string" ? chat.contactId : undefined;
-    const contact = contactId ? getContact(contactId) : undefined;
-    return contactId
-      ? contact?.displayName ?? getDisplayNameFromJid(contactId)
-      : chat.groupName ?? getDisplayNameFromJid(chat.id);
-  };
-  const matchingChats = chats.filter((chat) =>
-    !normalizedSearch || getChatName(chat).toLowerCase().includes(normalizedSearch)
-  );
 
   const renderChat = (chat: Chat) => {
-    const contactId = typeof chat.contactId === "string" ? chat.contactId : undefined;
-    const contact = contactId ? getContact(contactId) : undefined;
+    const name = chat.displayName || chat.groupName || getDisplayNameFromJid(chat.id);
     const lastMessage = chat.messages[chat.messages.length - 1];
-    const sender = lastMessage && chat.group
-      ? chat.participants?.find(({ id }) => id === lastMessage.contactId)
-      : undefined;
-    const senderContact = lastMessage && chat.group
-      ? (sender?.phoneNumber ? getContact(sender.phoneNumber) : undefined) ?? getContact(lastMessage.contactId)
-      : undefined;
-    const senderDisplayName = sender?.name && !isPhonePlaceholder(sender.name) ? sender.name : undefined;
-    const contactDisplayName = senderContact?.displayName && !isPhonePlaceholder(senderContact.displayName)
-      ? senderContact.displayName
-      : undefined;
-    const senderName = lastMessage && chat.group
-      ? (senderContact?.isSaved ? senderContact.displayName : undefined) || senderDisplayName ||
-        contactDisplayName || (sender?.phoneNumber ? `+${sender.phoneNumber}` : getDisplayNameFromJid(lastMessage.contactId))
-      : undefined;
+    let senderName: string | undefined;
+    if (lastMessage && chat.group) {
+      if (lastMessage.isSentFromUser) {
+        senderName = "You";
+      } else if (lastMessage.senderName && !isPhonePlaceholder(lastMessage.senderName)) {
+        senderName = lastMessage.senderName;
+      } else {
+        const sender = chat.participants?.find(({ id }) => id === lastMessage.contactId);
+        const senderDisplay =
+          sender?.name && !isPhonePlaceholder(sender.name) ? sender.name : undefined;
+        senderName =
+          senderDisplay ||
+          (sender?.phoneNumber ? `+${sender.phoneNumber}` : getDisplayNameFromJid(lastMessage.contactId));
+      }
+    }
+
     return (
       <ChatRow
         key={chat.id}
         chat={chat}
-        name={getChatName(chat)}
-        avatar={contact?.contactAvatar}
+        name={name}
+        avatar={chat.groupAvatar}
         senderName={senderName}
         isCurrent={chat.id === currentChatId}
         typingMatchesLastSender={Boolean(lastMessage && typingContactId === lastMessage.contactId)}
         blueTickEnabled={blueTickEnabled}
         loadCurrentChat={loadCurrentChat}
+        prefetchChat={prefetchChat}
       />
     );
   };
@@ -239,12 +252,15 @@ const ChatList = memo(function ChatList({
       className="h-full w-full overflow-y-auto"
       onScroll={(event) => {
         const { clientHeight, scrollHeight, scrollTop } = event.currentTarget;
-        if (scrollTop + clientHeight < scrollHeight - 200) return;
+        if (scrollTop + clientHeight < scrollHeight - 250) return;
+        if (hasMore) {
+          loadMoreChats();
+        }
         setPagination((current) => ({
           search,
           count: Math.min(
             (current.search === search ? current.count : CHAT_PAGE_SIZE) + CHAT_PAGE_SIZE,
-            matchingChats.length,
+            Math.max(matchingChats.length, current.count + CHAT_PAGE_SIZE),
           ),
         }));
       }}
@@ -369,11 +385,20 @@ function Chats({ selectedTab }: { selectedTab: string }) {
     search,
     updateFilter,
     updateSearch,
-    chats: { filtered, isLoading, error },
+    loadMoreChats,
+    chats: { filtered, isLoading, hasMore, isServerFiltered, error },
   } = useChats();
-  const { getContact } = useContacts();
-  const { loadCurrentChat, contact, chatId } = useCurrentChat();
+  const { prefetchContacts } = useContacts();
+  const { loadCurrentChat, prefetchChat, typingContactId, chatId } = useCurrentChatSelection();
   const { profile: { blueTickEnabled } } = useProfile();
+
+  const tabChats = useMemo(
+    () =>
+      isServerFiltered
+        ? filtered
+        : filtered.filter((chat) => chat.archived === (selectedTab === "archived")),
+    [filtered, selectedTab, isServerFiltered]
+  );
 
   return (
     <section className="w-full h-full flex flex-col gap-3 p-4 relative">
@@ -382,12 +407,14 @@ function Chats({ selectedTab }: { selectedTab: string }) {
           {selectedTab}
         </p>
         <section className="flex justify-between items-center gap-2">
-          <TooltipWrapper showTooltip={false} onClick={openNewChatWindow}>
-            <svg aria-hidden="true" className="size-6 text-white" fill="none" viewBox="0 0 24 24">
-              <path fill="currentColor" d="M9.53 13h1.98v1.97c0 .43.25.85.67.98a1 1 0 0 0 1.31-.94v-2.02h1.98c.43 0 .85-.25.98-.67a1 1 0 0 0-.94-1.31h-2.02V9.03c0-.43-.25-.85-.67-.98a1 1 0 0 0-1.31.94v2.02H9.49a1 1 0 0 0-.94 1.31c.13.42.55.67.98.67Z" />
-              <path fill="currentColor" fillRule="evenodd" d="M.94 5.53 3 8.85v8.48C3 18.81 4.2 20 5.67 20h13.66c1.48 0 2.67-1.2 2.67-2.67V6.67C22 5.19 20.8 4 19.33 4H1.8a1 1 0 0 0-.85 1.53ZM5 8.28v9.05c0 .37.3.67.67.67h13.66c.37 0 .67-.3.67-.67V6.67c0-.37-.3-.67-.67-.67H3.6L5 8.28Z" clipRule="evenodd" />
-            </svg>
-          </TooltipWrapper>
+          <div onPointerEnter={prefetchContacts} onPointerDown={prefetchContacts} onFocus={prefetchContacts}>
+            <TooltipWrapper showTooltip={false} onClick={openNewChatWindow}>
+              <svg aria-hidden="true" className="size-6 text-white" fill="none" viewBox="0 0 24 24">
+                <path fill="currentColor" d="M9.53 13h1.98v1.97c0 .43.25.85.67.98a1 1 0 0 0 1.31-.94v-2.02h1.98c.43 0 .85-.25.98-.67a1 1 0 0 0-.94-1.31h-2.02V9.03c0-.43-.25-.85-.67-.98a1 1 0 0 0-1.31.94v2.02H9.49a1 1 0 0 0-.94 1.31c.13.42.55.67.98.67Z" />
+                <path fill="currentColor" fillRule="evenodd" d="M.94 5.53 3 8.85v8.48C3 18.81 4.2 20 5.67 20h13.66c1.48 0 2.67-1.2 2.67-2.67V6.67C22 5.19 20.8 4 19.33 4H1.8a1 1 0 0 0-.85 1.53ZM5 8.28v9.05c0 .37.3.67.67.67h13.66c.37 0 .67-.3.67-.67V6.67c0-.37-.3-.67-.67-.67H3.6L5 8.28Z" clipRule="evenodd" />
+              </svg>
+            </TooltipWrapper>
+          </div>
           <div className="relative">
             <ChatHeaderMenu />
           </div>
@@ -426,15 +453,18 @@ function Chats({ selectedTab }: { selectedTab: string }) {
       </section>
       <section className="flex min-h-0 w-full flex-1 flex-col overflow-hidden">
         <ChatList
-          chats={filtered.filter((chat) => chat.archived === (selectedTab === "archived"))}
+          chats={tabChats}
           search={search}
           isLoading={isLoading}
+          hasMore={hasMore}
+          isServerFiltered={isServerFiltered}
           error={error}
-          getContact={getContact}
           currentChatId={chatId}
-          typingContactId={contact?.typing ? contact.id : undefined}
+          typingContactId={typingContactId}
           blueTickEnabled={blueTickEnabled}
           loadCurrentChat={loadCurrentChat}
+          prefetchChat={prefetchChat}
+          loadMoreChats={loadMoreChats}
         />
       </section>
     </section>

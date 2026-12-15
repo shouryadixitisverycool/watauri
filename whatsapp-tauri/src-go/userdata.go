@@ -5,37 +5,241 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
 
+const currentSchemaVersion = 2
+
+var debugPerfLog = os.Getenv("WATAURI_DEBUG_LOG") == "1"
+
+type ChatQueryOptions struct {
+	Limit               int
+	Offset              int
+	IncludeParticipants bool
+	Archived            *bool
+	Filter              string // "", "unread", "favorites", "groups"
+	Search              string
+}
+
 type UserDataStore struct {
-	db *sql.DB
-	mu sync.RWMutex
+	db              *sql.DB
+	mu              sync.RWMutex
+	chatsVersion    int64
+	contactsVersion int64
+	chatRevisions   map[string]int64
+	totalChatsPlus1 atomic.Int64 // 0 = invalid, n+1 = cached count n
+	totalContPlus1  atomic.Int64 // 0 = invalid, n+1 = cached count n
+
+	stmtsOnce sync.Once
+	stmts     preparedStmts
+}
+
+type InsertMessageOptions struct {
+	SkipUnreadIncrement bool
+	SuppressSSE         bool
+}
+
+func escapeLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
+
+type preparedStmts struct {
+	msgsLatest        *sql.Stmt
+	msgsBefore        *sql.Stmt
+	msgsAfterRev      *sql.Stmt
+	msgsAfterTime     *sql.Stmt
+	oldestUnread      *sql.Stmt
+	msgsFromAnchor    *sql.Stmt
+	chatParticipants  *sql.Stmt
+	resolveContact    *sql.Stmt
+	chatsDefaultPage  *sql.Stmt
+	contactsDefaultPg *sql.Stmt
+}
+
+func (s *UserDataStore) initStmts() {
+	s.stmtsOnce.Do(func() {
+		s.stmts.msgsLatest, _ = s.db.Prepare(`SELECT id, sender_jid, text, timestamp, status, media_type, is_from_me, revision FROM messages WHERE chat_jid = ? ORDER BY timestamp_epoch DESC, id DESC LIMIT ?`)
+		s.stmts.msgsBefore, _ = s.db.Prepare(`SELECT id, sender_jid, text, timestamp, status, media_type, is_from_me, revision FROM messages WHERE chat_jid = ? AND (timestamp_epoch < ? OR (timestamp_epoch = ? AND id < ?)) ORDER BY timestamp_epoch DESC, id DESC LIMIT ?`)
+		s.stmts.msgsAfterRev, _ = s.db.Prepare(`SELECT id, sender_jid, text, timestamp, status, media_type, is_from_me, revision FROM messages WHERE chat_jid = ? AND revision > ? ORDER BY revision ASC LIMIT ?`)
+		s.stmts.msgsAfterTime, _ = s.db.Prepare(`SELECT id, sender_jid, text, timestamp, status, media_type, is_from_me, revision FROM messages WHERE chat_jid = ? AND (timestamp_epoch > ? OR (timestamp_epoch = ? AND id > ?)) ORDER BY timestamp_epoch ASC, id ASC LIMIT ?`)
+		s.stmts.oldestUnread, _ = s.db.Prepare(`SELECT id, timestamp_epoch FROM messages WHERE chat_jid = ? AND is_from_me = 0 AND status != 'read' ORDER BY timestamp_epoch ASC, id ASC LIMIT 1`)
+		s.stmts.msgsFromAnchor, _ = s.db.Prepare(`SELECT id, sender_jid, text, timestamp, status, media_type, is_from_me, revision FROM messages WHERE chat_jid = ? AND (timestamp_epoch > ? OR (timestamp_epoch = ? AND id >= ?)) ORDER BY timestamp_epoch ASC, id ASC LIMIT ?`)
+		s.stmts.chatParticipants, _ = s.db.Prepare(`SELECT
+			p.user_jid,
+			COALESCE(CASE WHEN p.user_jid LIKE '%@s.whatsapp.net' THEN p.user_jid END, lid_map.phone_jid) AS phone_jid,
+			COALESCE(CASE WHEN p.user_jid LIKE '%@lid' THEN p.user_jid END, phone_map.lid_jid) AS lid_jid,
+			COALESCE(NULLIF(c.name, ''), NULLIF(pc.name, ''), NULLIF(lc.name, '')) AS name,
+			COALESCE(NULLIF(c.avatar, ''), NULLIF(pc.avatar, ''), NULLIF(lc.avatar, '')) AS avatar,
+			COALESCE(NULLIF(c.push_name, ''), NULLIF(pc.push_name, ''), NULLIF(lc.push_name, '')) AS push_name,
+			COALESCE(NULLIF(c.status, ''), NULLIF(pc.status, ''), NULLIF(lc.status, '')) AS status
+		FROM chat_participants p
+		LEFT JOIN contacts c ON c.jid = p.user_jid
+		LEFT JOIN jid_mappings lid_map ON lid_map.lid_jid = p.user_jid
+		LEFT JOIN contacts pc ON pc.jid = lid_map.phone_jid
+		LEFT JOIN jid_mappings phone_map ON phone_map.phone_jid = p.user_jid
+		LEFT JOIN contacts lc ON lc.jid = phone_map.lid_jid
+		WHERE p.chat_jid = ?
+		ORDER BY p.rank DESC,
+			COALESCE(NULLIF(c.name, ''), NULLIF(pc.name, ''), NULLIF(lc.name, ''), NULLIF(c.push_name, ''), NULLIF(pc.push_name, ''), NULLIF(lc.push_name, ''), p.user_jid)`)
+		s.stmts.resolveContact, _ = s.db.Prepare(`SELECT
+			COALESCE(c.jid, pc.jid, lc.jid) AS found_jid,
+			COALESCE(CASE WHEN ? LIKE '%@s.whatsapp.net' THEN ? END, lid_map.phone_jid) AS phone_jid,
+			COALESCE(CASE WHEN ? LIKE '%@lid' THEN ? END, phone_map.lid_jid) AS lid_jid,
+			COALESCE(NULLIF(c.name, ''), NULLIF(pc.name, ''), NULLIF(lc.name, '')) AS name,
+			COALESCE(NULLIF(c.avatar, ''), NULLIF(pc.avatar, ''), NULLIF(lc.avatar, '')) AS avatar,
+			COALESCE(NULLIF(c.push_name, ''), NULLIF(pc.push_name, ''), NULLIF(lc.push_name, '')) AS push_name,
+			COALESCE(NULLIF(c.status, ''), NULLIF(pc.status, ''), NULLIF(lc.status, '')) AS status
+		FROM (SELECT ? AS jid) q
+		LEFT JOIN contacts c ON c.jid = q.jid
+		LEFT JOIN jid_mappings lid_map ON lid_map.lid_jid = q.jid
+		LEFT JOIN contacts pc ON pc.jid = lid_map.phone_jid
+		LEFT JOIN jid_mappings phone_map ON phone_map.phone_jid = q.jid
+		LEFT JOIN contacts lc ON lc.jid = phone_map.lid_jid`)
+		s.stmts.chatsDefaultPage, _ = s.db.Prepare(`SELECT
+			ch.jid,
+			CASE WHEN ch.is_group = 0 THEN
+				COALESCE(NULLIF(c.name, ''), NULLIF(pc.name, ''), NULLIF(lc.name, ''), NULLIF(c.push_name, ''), NULLIF(pc.push_name, ''), NULLIF(lc.push_name, ''), NULLIF(ch.name, ''))
+			ELSE
+				NULLIF(ch.name, '')
+			END AS resolved_name,
+			COALESCE(NULLIF(ch.avatar, ''), CASE WHEN ch.is_group = 0 THEN COALESCE(NULLIF(c.avatar, ''), NULLIF(pc.avatar, ''), NULLIF(lc.avatar, '')) END) AS resolved_avatar,
+			ch.last_message_id, ch.last_message_text, ch.last_message_timestamp, ch.last_message_sender,
+			CASE WHEN ch.is_group = 1 AND ch.last_message_sender IS NOT NULL AND ch.last_message_sender != '' THEN
+				COALESCE(NULLIF(sc.name, ''), NULLIF(spc.name, ''), NULLIF(slc.name, ''), NULLIF(sc.push_name, ''), NULLIF(spc.push_name, ''), NULLIF(slc.push_name, ''))
+			END AS last_sender_name,
+			ch.unread_count, ch.is_group, ch.is_archived, ch.is_starred, ch.is_community,
+			lm.is_from_me, lm.status, lm.media_type
+		FROM chats ch
+		LEFT JOIN contacts c ON ch.is_group = 0 AND c.jid = ch.jid
+		LEFT JOIN jid_mappings lid_m ON ch.is_group = 0 AND lid_m.lid_jid = ch.jid
+		LEFT JOIN contacts pc ON pc.jid = lid_m.phone_jid
+		LEFT JOIN jid_mappings phone_m ON ch.is_group = 0 AND phone_m.phone_jid = ch.jid
+		LEFT JOIN contacts lc ON lc.jid = phone_m.lid_jid
+		LEFT JOIN contacts sc ON ch.is_group = 1 AND sc.jid = ch.last_message_sender
+		LEFT JOIN jid_mappings slid_m ON ch.is_group = 1 AND slid_m.lid_jid = ch.last_message_sender
+		LEFT JOIN contacts spc ON spc.jid = slid_m.phone_jid
+		LEFT JOIN jid_mappings sphone_m ON ch.is_group = 1 AND sphone_m.phone_jid = ch.last_message_sender
+		LEFT JOIN contacts slc ON slc.jid = sphone_m.lid_jid
+		LEFT JOIN messages lm ON lm.id = ch.last_message_id
+		ORDER BY ch.last_message_timestamp_epoch DESC, ch.jid DESC
+		LIMIT ? OFFSET ?`)
+		s.stmts.contactsDefaultPg, _ = s.db.Prepare(`SELECT jid, name, avatar, push_name, status, is_saved FROM contacts ORDER BY is_saved DESC, sort_name COLLATE NOCASE, jid LIMIT ? OFFSET ?`)
+	})
+}
+
+func configureSQLite(db *sql.DB) {
+	pragmas := []string{
+		`PRAGMA journal_mode = WAL`,
+		`PRAGMA synchronous = NORMAL`,
+		`PRAGMA cache_size = -64000`,
+		`PRAGMA temp_store = MEMORY`,
+		`PRAGMA mmap_size = 268435456`,
+		`PRAGMA busy_timeout = 5000`,
+	}
+	for _, p := range pragmas {
+		_, _ = db.Exec(p)
+	}
 }
 
 func newUserDataStore() (*UserDataStore, error) {
 	log.Println("[store] Opening userdata.db with WAL journal mode")
-	db, err := sql.Open("sqlite", "file:userdata.db?_journal_mode=WAL")
+	dsn := "file:userdata.db?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-64000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(268435456)&_pragma=busy_timeout(5000)"
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		log.Printf("[store] Failed to open userdata.db: %v", err)
 		return nil, err
 	}
-	s := &UserDataStore{db: db}
+	s := &UserDataStore{
+		db:              db,
+		chatsVersion:    1,
+		contactsVersion: 1,
+		chatRevisions:   make(map[string]int64),
+	}
 	log.Println("[store] Running schema migration...")
 	if err := s.migrate(); err != nil {
 		log.Printf("[store] Migration failed: %v", err)
 		return nil, err
 	}
+	s.initStmts()
 	log.Println("[store] Schema migration complete")
 	return s, nil
 }
 
+func (s *UserDataStore) ensureMapsLocked() {
+	if s.chatRevisions == nil {
+		s.chatRevisions = make(map[string]int64)
+	}
+	if s.chatsVersion == 0 {
+		s.chatsVersion = 1
+	}
+	if s.contactsVersion == 0 {
+		s.contactsVersion = 1
+	}
+}
+
+func (s *UserDataStore) ChatsVersion() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.chatsVersion == 0 {
+		return 1
+	}
+	return s.chatsVersion
+}
+
+func (s *UserDataStore) ContactsVersion() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.contactsVersion == 0 {
+		return 1
+	}
+	return s.contactsVersion
+}
+
+func (s *UserDataStore) ChatRevision(chatJID string) (int64, error) {
+	s.mu.RLock()
+	if s.chatRevisions != nil {
+		if rev, ok := s.chatRevisions[chatJID]; ok {
+			s.mu.RUnlock()
+			return rev, nil
+		}
+	}
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureMapsLocked()
+	if rev, ok := s.chatRevisions[chatJID]; ok {
+		return rev, nil
+	}
+	var latest int64
+	if err := s.db.QueryRow(`SELECT COALESCE(MAX(revision), 0) FROM messages WHERE chat_jid = ?`, chatJID).Scan(&latest); err != nil {
+		return 0, err
+	}
+	s.chatRevisions[chatJID] = latest
+	return latest, nil
+}
+
 func (s *UserDataStore) migrate() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureMapsLocked()
+
+	var version int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	if version >= currentSchemaVersion {
+		return nil
+	}
+
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -77,7 +281,9 @@ func (s *UserDataStore) migrate() error {
 			name TEXT,
 			avatar TEXT,
 			push_name TEXT,
-			status TEXT
+			status TEXT,
+			sort_name TEXT,
+			is_saved INTEGER DEFAULT 0
 		)`,
 		`CREATE TABLE IF NOT EXISTS chat_participants (
 			chat_jid TEXT NOT NULL,
@@ -119,18 +325,27 @@ func (s *UserDataStore) migrate() error {
 	if err := addColumnIfMissing(tx, "messages", "revision", "INTEGER"); err != nil {
 		return err
 	}
+	if err := addColumnIfMissing(tx, "contacts", "sort_name", "TEXT"); err != nil {
+		return err
+	}
+	if err := addColumnIfMissing(tx, "contacts", "is_saved", "INTEGER DEFAULT 0"); err != nil {
+		return err
+	}
 	if err := backfillEpochs(tx); err != nil {
 		return err
 	}
 	for _, q := range []string{
 		`UPDATE messages SET revision = rowid WHERE revision IS NULL OR revision = 0`,
+		`UPDATE contacts SET sort_name = COALESCE(NULLIF(name, ''), NULLIF(push_name, ''), jid), is_saved = CASE WHEN name IS NOT NULL AND name != '' THEN 1 ELSE 0 END WHERE sort_name IS NULL OR sort_name = ''`,
 		`CREATE TABLE IF NOT EXISTS message_revision (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), revision INTEGER NOT NULL)`,
 		`INSERT INTO message_revision (singleton, revision) SELECT 1, COALESCE(MAX(revision), 0) FROM messages WHERE true ON CONFLICT(singleton) DO UPDATE SET revision = MAX(message_revision.revision, excluded.revision)`,
-		`DROP INDEX IF EXISTS messages_chat_newest_idx`,
+		`CREATE INDEX IF NOT EXISTS chats_last_message_epoch_idx ON chats(last_message_timestamp_epoch DESC, jid DESC)`,
 		`CREATE INDEX IF NOT EXISTS messages_chat_newest_idx ON messages(chat_jid, timestamp_epoch DESC, id DESC)`,
 		`CREATE INDEX IF NOT EXISTS messages_chat_revision_idx ON messages(chat_jid, revision)`,
+		`CREATE INDEX IF NOT EXISTS messages_chat_unread_idx ON messages(chat_jid, timestamp_epoch ASC, id ASC) WHERE is_from_me = 0 AND status != 'read'`,
 		`CREATE INDEX IF NOT EXISTS chat_participants_user_idx ON chat_participants(user_jid)`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS jid_mappings_phone_jid_idx ON jid_mappings(phone_jid)`,
+		`CREATE INDEX IF NOT EXISTS contacts_list_idx ON contacts(is_saved DESC, sort_name COLLATE NOCASE, jid)`,
 		`INSERT INTO messages_fts(messages_fts) VALUES('rebuild')`,
 		`CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
 			INSERT INTO messages_fts(rowid, text) VALUES (new.rowid, new.text);
@@ -142,6 +357,7 @@ func (s *UserDataStore) migrate() error {
 			INSERT INTO messages_fts(messages_fts, rowid, text) VALUES('delete', old.rowid, old.text);
 			INSERT INTO messages_fts(rowid, text) VALUES (new.rowid, new.text);
 		END`,
+		fmt.Sprintf(`PRAGMA user_version = %d`, currentSchemaVersion),
 	} {
 		if _, err := tx.Exec(q); err != nil {
 			return err
@@ -222,9 +438,45 @@ func timestampEpoch(timestamp string) (int64, error) {
 	return parsed.UnixNano(), nil
 }
 
+func computeContactSortFields(c User) (string, int) {
+	isSaved := 0
+	sortName := c.ID
+	if c.Name != "" {
+		sortName = c.Name
+		isSaved = 1
+	} else if c.PushName != "" {
+		sortName = c.PushName
+	}
+	return sortName, isSaved
+}
+
+func (s *UserDataStore) EnsureChatExists(jid string, isGroup bool) error {
+	s.mu.Lock()
+	s.ensureMapsLocked()
+
+	res, err := s.db.Exec(
+		`INSERT OR IGNORE INTO chats (jid, is_group, updated_at) VALUES (?, ?, ?)`,
+		jid, boolToInt(isGroup), time.Now().Format(time.RFC3339),
+	)
+	if err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	affected, _ := res.RowsAffected()
+	if affected > 0 {
+		s.chatsVersion++
+		s.totalChatsPlus1.Store(0)
+	}
+	s.mu.Unlock()
+	if affected > 0 {
+		invalidateHTTPCache()
+	}
+	return nil
+}
+
 func (s *UserDataStore) UpsertChat(chat Chat) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.ensureMapsLocked()
 
 	start := time.Now()
 	now := time.Now().Format(time.RFC3339)
@@ -232,6 +484,7 @@ func (s *UserDataStore) UpsertChat(chat Chat) error {
 	if chat.LastMessageTimestamp != "" {
 		epoch, err := timestampEpoch(chat.LastMessageTimestamp)
 		if err != nil {
+			s.mu.Unlock()
 			return err
 		}
 		lastMessageEpoch = &epoch
@@ -259,14 +512,20 @@ func (s *UserDataStore) UpsertChat(chat Chat) error {
 		now,
 	)
 	if err != nil {
+		s.mu.Unlock()
 		log.Printf("[store] UpsertChat(%s) error: %v (%v)", chat.ID, err, time.Since(start))
+		return err
 	}
-	return err
+	s.chatsVersion++
+	s.totalChatsPlus1.Store(0)
+	s.mu.Unlock()
+	invalidateHTTPCache()
+	return nil
 }
 
 func (s *UserDataStore) UpsertChatParticipant(chatJID, userJID string, rank int) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.ensureMapsLocked()
 
 	start := time.Now()
 	_, err := s.db.Exec(
@@ -278,26 +537,41 @@ func (s *UserDataStore) UpsertChatParticipant(chatJID, userJID string, rank int)
 		chatJID, userJID, rank, start.Format(time.RFC3339),
 	)
 	if err != nil {
+		s.mu.Unlock()
 		log.Printf("[store] UpsertChatParticipant(%s -> %s) error: %v (%v)", userJID, chatJID, err, time.Since(start))
 		return err
 	}
-
+	s.chatsVersion++
+	s.mu.Unlock()
+	invalidateHTTPCache()
+	if eventBus != nil {
+		eventBus.Publish("chats_updated", map[string]string{"chatId": chatJID})
+	}
 	return nil
 }
 
 func (s *UserDataStore) DeleteChatParticipant(chatJID, userJID string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.ensureMapsLocked()
 	start := time.Now()
 	_, err := s.db.Exec(
 		`DELETE FROM chat_participants WHERE chat_jid = ? AND user_jid = ?`,
 		chatJID, userJID,
 	)
 	if err != nil {
+		s.mu.Unlock()
 		log.Printf("[store] DeleteChatParticipant(%s -> %s) error: %v (%v)", userJID, chatJID, err, time.Since(start))
 		return err
 	}
-	log.Printf("[store] DeleteChatParticipant(%s -> %s) OK (%v)", userJID, chatJID, time.Since(start))
+	s.chatsVersion++
+	s.mu.Unlock()
+	invalidateHTTPCache()
+	if eventBus != nil {
+		eventBus.Publish("chats_updated", map[string]string{"chatId": chatJID})
+	}
+	if debugPerfLog {
+		log.Printf("[store] DeleteChatParticipant(%s -> %s) OK (%v)", userJID, chatJID, time.Since(start))
+	}
 	return nil
 }
 
@@ -308,55 +582,61 @@ func (s *UserDataStore) ResolveContact(jid string) (User, bool, error) {
 }
 
 func (s *UserDataStore) resolveContactLocked(jid string) (User, bool, error) {
-	candidates := []string{jid}
-	if strings.HasSuffix(jid, "@lid") {
-		var phoneJID string
-		err := s.db.QueryRow(
-			`SELECT phone_jid FROM jid_mappings WHERE lid_jid = ?`,
-			jid,
-		).Scan(&phoneJID)
-		if err != nil && err != sql.ErrNoRows {
-			return User{}, false, err
-		}
-		if phoneJID != "" {
-			candidates = append(candidates, phoneJID)
-		}
-	} else if strings.HasSuffix(jid, "@s.whatsapp.net") {
-		var lidJID string
-		err := s.db.QueryRow(
-			`SELECT lid_jid FROM jid_mappings WHERE phone_jid = ?`,
-			jid,
-		).Scan(&lidJID)
-		if err != nil && err != sql.ErrNoRows {
-			return User{}, false, err
-		}
-		if lidJID != "" {
-			candidates = append(candidates, lidJID)
-		}
-	}
-
+	s.initStmts()
 	var best User
-	bestScore := 0
-	for _, candidate := range candidates {
-		var contact User
-		err := s.db.QueryRow(
-			`SELECT jid, name, avatar, push_name, status FROM contacts WHERE jid = ?`,
-			candidate,
-		).Scan(&contact.ID, &contact.Name, &contact.Avatar, &contact.PushName, &contact.Status)
-
-		if err == sql.ErrNoRows {
-			continue
-		}
-		if err != nil {
-			return User{}, false, err
-		}
-		score := contactScore(contact)
-		if score > bestScore {
-			best = contact
-			bestScore = score
-		}
+	var name, avatar, pushName, status, phoneJID, lidJID sql.NullString
+	var foundJID sql.NullString
+	var row *sql.Row
+	if s.stmts.resolveContact != nil {
+		row = s.stmts.resolveContact.QueryRow(jid, jid, jid, jid, jid)
+	} else {
+		row = s.db.QueryRow(
+			`SELECT
+			COALESCE(c.jid, pc.jid, lc.jid) AS found_jid,
+			COALESCE(CASE WHEN ? LIKE '%@s.whatsapp.net' THEN ? END, lid_map.phone_jid) AS phone_jid,
+			COALESCE(CASE WHEN ? LIKE '%@lid' THEN ? END, phone_map.lid_jid) AS lid_jid,
+			COALESCE(NULLIF(c.name, ''), NULLIF(pc.name, ''), NULLIF(lc.name, '')) AS name,
+			COALESCE(NULLIF(c.avatar, ''), NULLIF(pc.avatar, ''), NULLIF(lc.avatar, '')) AS avatar,
+			COALESCE(NULLIF(c.push_name, ''), NULLIF(pc.push_name, ''), NULLIF(lc.push_name, '')) AS push_name,
+			COALESCE(NULLIF(c.status, ''), NULLIF(pc.status, ''), NULLIF(lc.status, '')) AS status
+		FROM (SELECT ? AS jid) q
+		LEFT JOIN contacts c ON c.jid = q.jid
+		LEFT JOIN jid_mappings lid_map ON lid_map.lid_jid = q.jid
+		LEFT JOIN contacts pc ON pc.jid = lid_map.phone_jid
+		LEFT JOIN jid_mappings phone_map ON phone_map.phone_jid = q.jid
+		LEFT JOIN contacts lc ON lc.jid = phone_map.lid_jid`,
+			jid, jid, jid, jid, jid,
+		)
 	}
-	return best, bestScore > 0, nil
+	err := row.Scan(&foundJID, &phoneJID, &lidJID, &name, &avatar, &pushName, &status)
+	if err != nil {
+		return User{}, false, err
+	}
+	if !foundJID.Valid {
+		return User{}, false, nil
+	}
+	best.ID = jid
+	if name.Valid {
+		best.Name = name.String
+		best.IsSaved = name.String != ""
+	}
+	if avatar.Valid {
+		best.Avatar = avatar.String
+	}
+	if pushName.Valid {
+		best.PushName = pushName.String
+	}
+	if status.Valid {
+		best.Status = status.String
+	}
+	if phoneJID.Valid {
+		best.PhoneJID = phoneJID.String
+		best.PhoneNumber = phoneNumberFromJID(phoneJID.String)
+	}
+	if lidJID.Valid {
+		best.LIDJID = lidJID.String
+	}
+	return best, true, nil
 }
 
 func contactScore(contact User) int {
@@ -420,16 +700,18 @@ func (s *UserDataStore) canonicalDirectChatJIDLocked(jid string) (string, error)
 
 func (s *UserDataStore) UpsertJIDMapping(lidJID, phoneJID string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.ensureMapsLocked()
 
 	start := time.Now()
 	tx, err := s.db.Begin()
 	if err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	defer tx.Rollback()
 
 	if _, err := tx.Exec(`DELETE FROM jid_mappings WHERE lid_jid <> ? AND phone_jid = ?`, lidJID, phoneJID); err != nil {
+		s.mu.Unlock()
 		log.Printf("[store] UpsertJIDMapping(%s -> %s) delete error: %v (%v)", lidJID, phoneJID, err, time.Since(start))
 		return err
 	}
@@ -441,101 +723,569 @@ func (s *UserDataStore) UpsertJIDMapping(lidJID, phoneJID string) error {
 			updated_at = excluded.updated_at`,
 		lidJID, phoneJID, start.Format(time.RFC3339),
 	); err != nil {
+		s.mu.Unlock()
 		log.Printf("[store] UpsertJIDMapping(%s -> %s) error: %v (%v)", lidJID, phoneJID, err, time.Since(start))
 		return err
 	}
 	if err := tx.Commit(); err != nil {
+		s.mu.Unlock()
 		log.Printf("[store] UpsertJIDMapping(%s -> %s) commit error: %v (%v)", lidJID, phoneJID, err, time.Since(start))
 		return err
 	}
 
+	s.chatsVersion++
+	s.contactsVersion++
+	s.mu.Unlock()
+	invalidateHTTPCache()
 	return nil
 }
 
+func (s *UserDataStore) UpsertContactsBatch(contacts []User) (int, error) {
+	if len(contacts) == 0 {
+		return 0, nil
+	}
+	s.mu.Lock()
+	s.ensureMapsLocked()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		s.mu.Unlock()
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	stmt, err := tx.Prepare(`INSERT INTO contacts (jid, name, avatar, push_name, status, sort_name, is_saved)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(jid) DO UPDATE SET
+			name = COALESCE(NULLIF(EXCLUDED.name, ''), name),
+			avatar = COALESCE(NULLIF(EXCLUDED.avatar, ''), avatar),
+			push_name = COALESCE(NULLIF(EXCLUDED.push_name, ''), push_name),
+			status = COALESCE(NULLIF(EXCLUDED.status, ''), status),
+			sort_name = COALESCE(NULLIF(COALESCE(NULLIF(EXCLUDED.name, ''), name), ''), NULLIF(COALESCE(NULLIF(EXCLUDED.push_name, ''), push_name), ''), contacts.jid),
+			is_saved = CASE WHEN COALESCE(NULLIF(EXCLUDED.name, ''), name) != '' THEN 1 ELSE 0 END`)
+	if err != nil {
+		s.mu.Unlock()
+		return 0, err
+	}
+	defer stmt.Close()
+
+	stored := 0
+	for _, contact := range contacts {
+		if contact.ID == "" {
+			continue
+		}
+		sortName, isSaved := computeContactSortFields(contact)
+		if _, err := stmt.Exec(contact.ID, contact.Name, contact.Avatar, contact.PushName, contact.Status, sortName, isSaved); err != nil {
+			continue
+		}
+		stored++
+	}
+	if err := tx.Commit(); err != nil {
+		s.mu.Unlock()
+		return 0, err
+	}
+	s.contactsVersion++
+	s.chatsVersion++
+	s.totalContPlus1.Store(0)
+	s.mu.Unlock()
+	invalidateHTTPCache()
+	if eventBus != nil {
+		eventBus.Publish("contacts_updated", map[string]int{"stored": stored})
+	}
+	return stored, nil
+}
+
 func (s *UserDataStore) GetChats() ([]Chat, error) {
+	page, err := s.GetChatsPage(ChatQueryOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return page.Chats, nil
+}
+
+func (s *UserDataStore) GetChatsPage(opts ChatQueryOptions) (ChatsPage, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	start := time.Now()
-	rows, err := s.db.Query(`SELECT jid, name, avatar, last_message_id, last_message_text, last_message_timestamp, last_message_sender, unread_count, is_group, is_archived, is_starred, is_community FROM chats ORDER BY last_message_timestamp_epoch DESC`)
+	version := s.chatsVersion
+	if version == 0 {
+		version = 1
+	}
+
+	whereClauses := []string{}
+	args := []any{}
+
+	if opts.Archived != nil {
+		whereClauses = append(whereClauses, "ch.is_archived = ?")
+		args = append(args, boolToInt(*opts.Archived))
+	}
+	switch opts.Filter {
+	case "unread":
+		whereClauses = append(whereClauses, "ch.unread_count > 0")
+	case "favorites":
+		whereClauses = append(whereClauses, "ch.is_starred = 1")
+	case "groups":
+		whereClauses = append(whereClauses, "ch.is_group = 1")
+	}
+
+	searchTrim := strings.TrimSpace(opts.Search)
+	hasWhere := len(whereClauses) > 0 || searchTrim != ""
+
+	fromJoin := `FROM chats ch
+		LEFT JOIN contacts c ON ch.is_group = 0 AND c.jid = ch.jid
+		LEFT JOIN jid_mappings lid_m ON ch.is_group = 0 AND lid_m.lid_jid = ch.jid
+		LEFT JOIN contacts pc ON pc.jid = lid_m.phone_jid
+		LEFT JOIN jid_mappings phone_m ON ch.is_group = 0 AND phone_m.phone_jid = ch.jid
+		LEFT JOIN contacts lc ON lc.jid = phone_m.lid_jid
+		LEFT JOIN contacts sc ON ch.is_group = 1 AND sc.jid = ch.last_message_sender
+		LEFT JOIN jid_mappings slid_m ON ch.is_group = 1 AND slid_m.lid_jid = ch.last_message_sender
+		LEFT JOIN contacts spc ON spc.jid = slid_m.phone_jid
+		LEFT JOIN jid_mappings sphone_m ON ch.is_group = 1 AND sphone_m.phone_jid = ch.last_message_sender
+		LEFT JOIN contacts slc ON slc.jid = sphone_m.lid_jid
+		LEFT JOIN messages lm ON lm.id = ch.last_message_id`
+
+	if searchTrim != "" {
+		like := "%" + escapeLike(searchTrim) + "%"
+		whereClauses = append(whereClauses, `(
+			ch.name LIKE ? ESCAPE '\' COLLATE NOCASE
+			OR ch.jid LIKE ? ESCAPE '\' COLLATE NOCASE
+			OR (ch.is_group = 0 AND (
+				c.name LIKE ? ESCAPE '\' COLLATE NOCASE OR c.push_name LIKE ? ESCAPE '\' COLLATE NOCASE
+				OR pc.name LIKE ? ESCAPE '\' COLLATE NOCASE OR pc.push_name LIKE ? ESCAPE '\' COLLATE NOCASE
+				OR lc.name LIKE ? ESCAPE '\' COLLATE NOCASE OR lc.push_name LIKE ? ESCAPE '\' COLLATE NOCASE
+			))
+		)`)
+		args = append(args, like, like, like, like, like, like, like, like)
+	}
+
+	whereSQL := ""
+	if len(whereClauses) > 0 {
+		whereSQL = " WHERE " + strings.Join(whereClauses, " AND ")
+	}
+
+	var rows *sql.Rows
+	var err error
+	if !hasWhere && opts.Limit > 0 {
+		s.initStmts()
+		if s.stmts.chatsDefaultPage != nil {
+			rows, err = s.stmts.chatsDefaultPage.Query(opts.Limit+1, opts.Offset)
+		}
+	}
+	if rows == nil && err == nil {
+		// Single query for paginated or full list
+		selectSQL := `SELECT
+			ch.jid,
+			CASE WHEN ch.is_group = 0 THEN
+				COALESCE(
+					NULLIF(c.name, ''), NULLIF(pc.name, ''), NULLIF(lc.name, ''),
+					NULLIF(c.push_name, ''), NULLIF(pc.push_name, ''), NULLIF(lc.push_name, ''),
+					NULLIF(ch.name, '')
+				)
+			ELSE
+				NULLIF(ch.name, '')
+			END AS resolved_name,
+			COALESCE(
+				NULLIF(ch.avatar, ''),
+				CASE WHEN ch.is_group = 0 THEN COALESCE(NULLIF(c.avatar, ''), NULLIF(pc.avatar, ''), NULLIF(lc.avatar, '')) END
+			) AS resolved_avatar,
+			ch.last_message_id,
+			ch.last_message_text,
+			ch.last_message_timestamp,
+			ch.last_message_sender,
+			CASE WHEN ch.is_group = 1 AND ch.last_message_sender IS NOT NULL AND ch.last_message_sender != '' THEN
+				COALESCE(
+					NULLIF(sc.name, ''), NULLIF(spc.name, ''), NULLIF(slc.name, ''),
+					NULLIF(sc.push_name, ''), NULLIF(spc.push_name, ''), NULLIF(slc.push_name, '')
+				)
+			END AS last_sender_name,
+			ch.unread_count,
+			ch.is_group,
+			ch.is_archived,
+			ch.is_starred,
+			ch.is_community,
+			lm.is_from_me,
+			lm.status,
+			lm.media_type
+		` + fromJoin + whereSQL + ` ORDER BY ch.last_message_timestamp_epoch DESC, ch.jid DESC`
+
+		queryArgs := append([]any{}, args...)
+		if opts.Limit > 0 {
+			selectSQL += ` LIMIT ? OFFSET ?`
+			queryArgs = append(queryArgs, opts.Limit+1, opts.Offset)
+		}
+
+		rows, err = s.db.Query(selectSQL, queryArgs...)
+	}
 	if err != nil {
-		log.Printf("[store] GetChats query error: %v (%v)", err, time.Since(start))
+		log.Printf("[store] GetChatsPage query error: %v (%v)", err, time.Since(start))
+		return ChatsPage{}, err
+	}
+	defer rows.Close()
+
+	capHint := opts.Limit
+	if capHint <= 0 {
+		capHint = 64
+	}
+	chats := make([]Chat, 0, capHint)
+	var groupIDs []string
+
+	for rows.Next() {
+		var c Chat
+		var name, avatar sql.NullString
+		var lastMsgID, lastMsgText, lastMsgTS, lastMsgSender, lastSenderName sql.NullString
+		var isGroup, isArchived, isStarred, isCommunity int
+		var lmFromMe sql.NullInt64
+		var lmStatus, lmMediaType sql.NullString
+
+		if err := rows.Scan(
+			&c.ID, &name, &avatar,
+			&lastMsgID, &lastMsgText, &lastMsgTS, &lastMsgSender, &lastSenderName,
+			&c.UnreadCount, &isGroup, &isArchived, &isStarred, &isCommunity,
+			&lmFromMe, &lmStatus, &lmMediaType,
+		); err != nil {
+			log.Printf("[store] GetChatsPage row scan error: %v (%v)", err, time.Since(start))
+			return ChatsPage{}, err
+		}
+
+		c.IsGroup = intToBool(isGroup)
+		if name.Valid && name.String != "" {
+			n := name.String
+			c.Name = &n
+		} else if !c.IsGroup {
+			n := displayNameFromJID(c.ID)
+			c.Name = &n
+		}
+		if avatar.Valid && avatar.String != "" {
+			a := avatar.String
+			c.Avatar = &a
+		}
+		if lastMsgID.Valid && lastMsgID.String != "" {
+			status := lmStatus.String
+			if status == "" {
+				if lmFromMe.Valid && lmFromMe.Int64 == 1 {
+					status = "sent"
+				} else {
+					status = "received"
+				}
+			}
+			msg := &Message{
+				ID:         lastMsgID.String,
+				Text:       lastMsgText.String,
+				Timestamp:  lastMsgTS.String,
+				SenderID:   lastMsgSender.String,
+				SenderName: lastSenderName.String,
+				Status:     status,
+				MediaType:  lmMediaType.String,
+				IsFromMe:   lmFromMe.Valid && lmFromMe.Int64 == 1,
+			}
+			c.LastMessage = msg
+		}
+
+		c.IsArchived = intToBool(isArchived)
+		c.IsStarred = intToBool(isStarred)
+		c.IsCommunity = intToBool(isCommunity)
+		c.CanSend = true
+		c.IsFavorite = c.IsStarred
+
+		if c.IsGroup && opts.IncludeParticipants {
+			groupIDs = append(groupIDs, c.ID)
+		}
+		chats = append(chats, c)
+	}
+	if err := rows.Err(); err != nil {
+		return ChatsPage{}, err
+	}
+
+	hasMore := false
+	if opts.Limit > 0 && len(chats) > opts.Limit {
+		hasMore = true
+		chats = chats[:opts.Limit]
+		if len(groupIDs) > 0 && opts.IncludeParticipants {
+			groupIDs = groupIDs[:0]
+			for _, c := range chats {
+				if c.IsGroup {
+					groupIDs = append(groupIDs, c.ID)
+				}
+			}
+		}
+	}
+
+	if opts.IncludeParticipants && len(groupIDs) > 0 {
+		byChat, err := s.getChatParticipantsBatchLocked(groupIDs)
+		if err != nil {
+			log.Printf("[store] batch participants error: %v", err)
+		} else {
+			for i := range chats {
+				if chats[i].IsGroup {
+					if parts, ok := byChat[chats[i].ID]; ok {
+						chats[i].Participants = parts
+					} else {
+						chats[i].Participants = []User{}
+					}
+				}
+			}
+		}
+	}
+
+	total := len(chats)
+	if opts.Limit > 0 {
+		if !hasWhere {
+			if cached := s.totalChatsPlus1.Load(); cached > 0 {
+				total = int(cached - 1)
+			} else if err := s.db.QueryRow(`SELECT COUNT(*) FROM chats`).Scan(&total); err == nil {
+				s.totalChatsPlus1.Store(int64(total) + 1)
+			}
+		} else if hasMore {
+			total = opts.Offset + len(chats) + 1
+		} else {
+			total = opts.Offset + len(chats)
+		}
+	}
+
+	var nextOffset *int
+	if hasMore {
+		next := opts.Offset + len(chats)
+		nextOffset = &next
+	}
+
+	if debugPerfLog {
+		log.Printf("[store] GetChatsPage -> %d chats (hasMore=%v, %v)", len(chats), hasMore, time.Since(start))
+	}
+	return ChatsPage{
+		Chats:      chats,
+		Total:      total,
+		HasMore:    hasMore,
+		NextOffset: nextOffset,
+		Revision:   version,
+	}, nil
+}
+
+func (s *UserDataStore) GetChatDetails(chatJID string) (ChatDetails, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var isGroup int
+	err := s.db.QueryRow(`SELECT is_group FROM chats WHERE jid = ?`, chatJID).Scan(&isGroup)
+	if errors.Is(err, sql.ErrNoRows) {
+		isGroup = boolToInt(strings.HasSuffix(chatJID, "@g.us"))
+	} else if err != nil {
+		return ChatDetails{}, err
+	}
+
+	if intToBool(isGroup) {
+		participants, err := s.getChatParticipantsLocked(chatJID)
+		if err != nil {
+			return ChatDetails{}, err
+		}
+		return ChatDetails{
+			ChatID:       chatJID,
+			IsGroup:      true,
+			Participants: participants,
+		}, nil
+	}
+
+	contact, ok, err := s.resolveContactLocked(chatJID)
+	if err != nil {
+		return ChatDetails{}, err
+	}
+	if !ok {
+		contact = User{
+			ID:          chatJID,
+			Name:        displayNameFromJID(chatJID),
+			PhoneNumber: phoneNumberFromJID(chatJID),
+		}
+	} else if contact.Name == "" {
+		if contact.PushName != "" {
+			contact.Name = contact.PushName
+		} else if contact.PhoneNumber != "" {
+			contact.Name = contact.PhoneNumber
+		} else {
+			contact.Name = displayNameFromJID(chatJID)
+		}
+	}
+	return ChatDetails{
+		ChatID:  chatJID,
+		IsGroup: false,
+		Contact: &contact,
+	}, nil
+}
+
+func (s *UserDataStore) GetCommonGroups(chatJID string) ([]Chat, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	candidates := []string{chatJID}
+	if strings.HasSuffix(chatJID, "@s.whatsapp.net") {
+		var lid string
+		if err := s.db.QueryRow(`SELECT lid_jid FROM jid_mappings WHERE phone_jid = ?`, chatJID).Scan(&lid); err == nil && lid != "" {
+			candidates = append(candidates, lid)
+		}
+	} else if strings.HasSuffix(chatJID, "@lid") {
+		var phone string
+		if err := s.db.QueryRow(`SELECT phone_jid FROM jid_mappings WHERE lid_jid = ?`, chatJID).Scan(&phone); err == nil && phone != "" {
+			candidates = append(candidates, phone)
+		}
+	}
+
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(candidates)), ",")
+	args := make([]any, len(candidates))
+	for i, c := range candidates {
+		args[i] = c
+	}
+
+	rows, err := s.db.Query(
+		`SELECT DISTINCT c.jid, c.name, c.avatar, c.last_message_id, c.last_message_text, c.last_message_timestamp, c.unread_count, c.is_archived, c.is_starred, c.is_community, c.last_message_timestamp_epoch
+		FROM chat_participants p
+		JOIN chats c ON c.jid = p.chat_jid
+		WHERE c.is_group = 1 AND p.user_jid IN (`+placeholders+`)
+		ORDER BY c.last_message_timestamp_epoch DESC, c.jid DESC`,
+		args...,
+	)
+	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var chats []Chat
+	groups := []Chat{}
 	for rows.Next() {
 		var c Chat
-		c.Participants = []User{}
-		var name, avatar sql.NullString
-		var lastMsgID, lastMsgText, lastMsgTS, lastMsgSender sql.NullString
-		var isGroup, isArchived, isStarred, isCommunity int
-
-		if err := rows.Scan(&c.ID, &name, &avatar, &lastMsgID, &lastMsgText, &lastMsgTS, &lastMsgSender, &c.UnreadCount, &isGroup, &isArchived, &isStarred, &isCommunity); err != nil {
-			log.Printf("[store] GetChats row scan error: %v (%v)", err, time.Since(start))
+		var name, avatar, lmID, lmText, lmTS sql.NullString
+		var isArchived, isStarred, isCommunity int
+		var lmEpoch sql.NullInt64
+		if err := rows.Scan(&c.ID, &name, &avatar, &lmID, &lmText, &lmTS, &c.UnreadCount, &isArchived, &isStarred, &isCommunity, &lmEpoch); err != nil {
 			return nil, err
 		}
-
-		if name.Valid {
-			c.Name = &name.String
+		c.IsGroup = true
+		c.CanSend = true
+		if name.Valid && name.String != "" {
+			n := name.String
+			c.Name = &n
 		}
-		if avatar.Valid {
-			c.Avatar = &avatar.String
+		if avatar.Valid && avatar.String != "" {
+			a := avatar.String
+			c.Avatar = &a
 		}
-		if lastMsgID.Valid {
-			c.LastMessage = &Message{ID: lastMsgID.String, Text: lastMsgText.String, Timestamp: lastMsgTS.String, SenderID: lastMsgSender.String}
-		}
-		c.IsGroup = intToBool(isGroup)
-		if !c.IsGroup {
-			contact, ok, err := s.resolveContactLocked(c.ID)
-			if err != nil {
-				log.Printf("[store] failed to resolve contact for chat %s: %v", c.ID, err)
-			} else if ok {
-				displayName := contactDisplayName(contact, c.ID)
-				c.Name = &displayName
-			} else if c.Name == nil || *c.Name == "" {
-				displayName := displayNameFromJID(c.ID)
-				c.Name = &displayName
-			}
-		}
-
-		if c.IsGroup {
-			participants, err := s.getChatParticipantsLocked(c.ID)
-			if err != nil {
-				log.Printf("[store] failed to load participants for group chat %s: %v", c.ID, err)
-			} else {
-				c.Participants = participants
+		if lmID.Valid && lmID.String != "" {
+			c.LastMessage = &Message{
+				ID:        lmID.String,
+				Text:      lmText.String,
+				Timestamp: lmTS.String,
 			}
 		}
 		c.IsArchived = intToBool(isArchived)
 		c.IsStarred = intToBool(isStarred)
 		c.IsCommunity = intToBool(isCommunity)
-		c.CanSend = true
-		c.IsPinned = false
-		c.IsMuted = false
-		c.IsFavorite = c.IsStarred
-		c.IsAnnouncement = false
-		c.IsSuspended = false
-		chats = append(chats, c)
+		groups = append(groups, c)
 	}
-	if err := rows.Err(); err != nil {
-		log.Printf("[store] GetChats rows iteration error: %v (%v)", err, time.Since(start))
-		return nil, err
-	}
-	log.Printf("[store] GetChats -> %d chats (%v)", len(chats), time.Since(start))
-	return chats, nil
+	return groups, rows.Err()
 }
 
-func (s *UserDataStore) getChatParticipantsLocked(chatJID string) ([]User, error) {
+func (s *UserDataStore) getChatParticipantsBatchLocked(chatJIDs []string) (map[string][]User, error) {
+	if len(chatJIDs) == 0 {
+		return map[string][]User{}, nil
+	}
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(chatJIDs)), ",")
+	args := make([]any, len(chatJIDs))
+	for i, id := range chatJIDs {
+		args[i] = id
+	}
 	rows, err := s.db.Query(
 		`SELECT
+			p.chat_jid,
 			p.user_jid,
 			COALESCE(
 				CASE WHEN p.user_jid LIKE '%@s.whatsapp.net' THEN p.user_jid END,
 				lid_map.phone_jid
 			) AS phone_jid,
+			COALESCE(
+				CASE WHEN p.user_jid LIKE '%@lid' THEN p.user_jid END,
+				phone_map.lid_jid
+			) AS lid_jid,
+			COALESCE(NULLIF(c.name, ''), NULLIF(pc.name, ''), NULLIF(lc.name, '')) AS name,
+			COALESCE(NULLIF(c.avatar, ''), NULLIF(pc.avatar, ''), NULLIF(lc.avatar, '')) AS avatar,
+			COALESCE(NULLIF(c.push_name, ''), NULLIF(pc.push_name, ''), NULLIF(lc.push_name, '')) AS push_name,
+			COALESCE(NULLIF(c.status, ''), NULLIF(pc.status, ''), NULLIF(lc.status, '')) AS status
+		FROM chat_participants p
+		LEFT JOIN contacts c ON c.jid = p.user_jid
+		LEFT JOIN jid_mappings lid_map ON lid_map.lid_jid = p.user_jid
+		LEFT JOIN contacts pc ON pc.jid = lid_map.phone_jid
+		LEFT JOIN jid_mappings phone_map ON phone_map.phone_jid = p.user_jid
+		LEFT JOIN contacts lc ON lc.jid = phone_map.lid_jid
+		WHERE p.chat_jid IN (`+placeholders+`)
+		ORDER BY p.chat_jid, p.rank DESC,
+			COALESCE(
+				NULLIF(c.name, ''), NULLIF(pc.name, ''), NULLIF(lc.name, ''),
+				NULLIF(c.push_name, ''), NULLIF(pc.push_name, ''), NULLIF(lc.push_name, ''),
+				p.user_jid
+			)`,
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
 
+	result := make(map[string][]User, len(chatJIDs))
+	for rows.Next() {
+		var chatJID string
+		var participant User
+		var name, avatar, pushName, status, phoneJID, lidJID sql.NullString
+		if err := rows.Scan(&chatJID, &participant.ID, &phoneJID, &lidJID, &name, &avatar, &pushName, &status); err != nil {
+			return nil, err
+		}
+		fillParticipant(&participant, name, avatar, pushName, status, phoneJID, lidJID)
+		result[chatJID] = append(result[chatJID], participant)
+	}
+	return result, rows.Err()
+}
+
+func fillParticipant(participant *User, name, avatar, pushName, status, phoneJID, lidJID sql.NullString) {
+	if name.Valid && name.String != "" {
+		participant.Name = name.String
+		participant.IsSaved = true
+	}
+	if avatar.Valid {
+		participant.Avatar = avatar.String
+	}
+	if pushName.Valid {
+		participant.PushName = pushName.String
+	}
+	if status.Valid {
+		participant.Status = status.String
+	}
+	if phoneJID.Valid {
+		participant.PhoneJID = phoneJID.String
+		participant.PhoneNumber = phoneNumberFromJID(phoneJID.String)
+	}
+	if participant.Name == "" {
+		if participant.PushName != "" {
+			participant.Name = participant.PushName
+		} else if participant.PhoneNumber != "" {
+			participant.Name = participant.PhoneNumber
+		} else {
+			participant.Name = displayNameFromJID(participant.ID)
+		}
+	}
+	if lidJID.Valid {
+		participant.LIDJID = lidJID.String
+	}
+}
+
+func (s *UserDataStore) getChatParticipantsLocked(chatJID string) ([]User, error) {
+	s.initStmts()
+	var rows *sql.Rows
+	var err error
+	if s.stmts.chatParticipants != nil {
+		rows, err = s.stmts.chatParticipants.Query(chatJID)
+	} else {
+		rows, err = s.db.Query(
+			`SELECT
+			p.user_jid,
+			COALESCE(
+				CASE WHEN p.user_jid LIKE '%@s.whatsapp.net' THEN p.user_jid END,
+				lid_map.phone_jid
+			) AS phone_jid,
 			COALESCE(
 				CASE WHEN p.user_jid LIKE '%@lid' THEN p.user_jid END,
 				phone_map.lid_jid
@@ -561,7 +1311,8 @@ func (s *UserDataStore) getChatParticipantsLocked(chatJID string) ([]User, error
 				NULLIF(lc.push_name, ''),
 				p.user_jid
 			)`,
-		chatJID)
+			chatJID)
+	}
 
 	if err != nil {
 		return nil, err
@@ -569,7 +1320,6 @@ func (s *UserDataStore) getChatParticipantsLocked(chatJID string) ([]User, error
 	defer rows.Close()
 
 	participants := []User{}
-
 	for rows.Next() {
 		var participant User
 		var name, avatar, pushName, status, phoneJID, lidJID sql.NullString
@@ -584,35 +1334,7 @@ func (s *UserDataStore) getChatParticipantsLocked(chatJID string) ([]User, error
 		); err != nil {
 			return nil, err
 		}
-		if name.Valid {
-			participant.Name = name.String
-		}
-		if avatar.Valid {
-			participant.Avatar = avatar.String
-		}
-		if pushName.Valid {
-			participant.PushName = pushName.String
-		}
-		if status.Valid {
-			participant.Status = status.String
-		}
-		if phoneJID.Valid {
-			participant.PhoneJID = phoneJID.String
-			participant.PhoneNumber = phoneNumberFromJID(phoneJID.String)
-		}
-		if participant.Name == "" {
-			if participant.PushName != "" {
-				participant.Name = participant.PushName
-			} else if participant.PhoneNumber != "" {
-				participant.Name = participant.PhoneNumber
-			} else {
-				participant.Name = displayNameFromJID(participant.ID)
-			}
-		}
-
-		if lidJID.Valid {
-			participant.LIDJID = lidJID.String
-		}
+		fillParticipant(&participant, name, avatar, pushName, status, phoneJID, lidJID)
 		participants = append(participants, participant)
 	}
 	if err := rows.Err(); err != nil {
@@ -630,16 +1352,22 @@ func phoneNumberFromJID(jid string) string {
 }
 
 func (s *UserDataStore) InsertMessage(msg Message) error {
+	return s.InsertMessageWithOptions(msg, InsertMessageOptions{})
+}
+
+func (s *UserDataStore) InsertMessageWithOptions(msg Message, opts InsertMessageOptions) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.ensureMapsLocked()
 
 	start := time.Now()
 	epoch, err := timestampEpoch(msg.Timestamp)
 	if err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
+		s.mu.Unlock()
 		return err
 	}
 
@@ -649,6 +1377,7 @@ func (s *UserDataStore) InsertMessage(msg Message) error {
 	)
 	if err != nil {
 		tx.Rollback()
+		s.mu.Unlock()
 		log.Printf("[store] InsertMessage(%s) error: %v (%v)", msg.ID, err, time.Since(start))
 		return err
 	}
@@ -656,20 +1385,26 @@ func (s *UserDataStore) InsertMessage(msg Message) error {
 	rows, err := result.RowsAffected()
 	if err != nil {
 		tx.Rollback()
+		s.mu.Unlock()
 		return err
 	}
+	var newRev int64
+	var chatUnread int
 	if rows > 0 {
 		revision, err := nextMessageRevision(tx)
 		if err != nil {
 			tx.Rollback()
+			s.mu.Unlock()
 			return err
 		}
+		newRev = revision
 		if _, err := tx.Exec(`UPDATE messages SET revision = ? WHERE id = ?`, revision, msg.ID); err != nil {
 			tx.Rollback()
+			s.mu.Unlock()
 			return err
 		}
 		unreadIncrement := 0
-		if !msg.IsFromMe {
+		if !msg.IsFromMe && !opts.SkipUnreadIncrement {
 			unreadIncrement = 1
 		}
 		_, err = tx.Exec(`
@@ -732,13 +1467,83 @@ func (s *UserDataStore) InsertMessage(msg Message) error {
 		)
 		if err != nil {
 			tx.Rollback()
+			s.mu.Unlock()
 			return err
+		}
+		if !opts.SuppressSSE {
+			_ = tx.QueryRow(`SELECT unread_count FROM chats WHERE jid = ?`, msg.ChatJID).Scan(&chatUnread)
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
+		s.mu.Unlock()
 		return err
 	}
+
+	needSSE := rows > 0 && !opts.SuppressSSE && eventBus != nil && eventBus.SubscriberCount() > 0
+	if rows > 0 {
+		s.chatRevisions[msg.ChatJID] = newRev
+		s.chatsVersion++
+		s.totalChatsPlus1.Store(0)
+	}
+	if needSSE && strings.HasSuffix(msg.ChatJID, "@g.us") && !msg.IsFromMe && msg.SenderName == "" {
+		if contact, ok, err := s.resolveContactLocked(msg.SenderID); err == nil && ok {
+			msg.SenderName = contactDisplayName(contact, msg.SenderID)
+		}
+	}
+	s.mu.Unlock()
+
+	if rows > 0 {
+		invalidateHTTPCache()
+		if needSSE {
+			msg.Revision = newRev
+			eventBus.Publish("message", map[string]any{
+				"chatId":       msg.ChatJID,
+				"message":      msg,
+				"unreadCount":  chatUnread,
+				"latestCursor": latestRevisionCursor(newRev),
+			})
+		}
+	}
+	return nil
+}
+
+func (s *UserDataStore) DeleteMessage(messageID, chatJID string) error {
+	s.mu.Lock()
+	s.ensureMapsLocked()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`DELETE FROM messages WHERE id = ?`, messageID); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	// Recompute chat's last_message_* if we just deleted the latest message
+	var prevID, prevText, prevTS, prevSender string
+	var prevEpoch int64
+	err = tx.QueryRow(
+		`SELECT id, text, timestamp, timestamp_epoch, sender_jid FROM messages WHERE chat_jid = ? ORDER BY timestamp_epoch DESC, id DESC LIMIT 1`,
+		chatJID,
+	).Scan(&prevID, &prevText, &prevTS, &prevEpoch, &prevSender)
+	if errors.Is(err, sql.ErrNoRows) {
+		_, _ = tx.Exec(`UPDATE chats SET last_message_id = NULL, last_message_text = NULL, last_message_timestamp = NULL, last_message_timestamp_epoch = NULL, last_message_sender = NULL WHERE jid = ? AND last_message_id = ?`, chatJID, messageID)
+	} else if err == nil {
+		_, _ = tx.Exec(`UPDATE chats SET last_message_id = ?, last_message_text = ?, last_message_timestamp = ?, last_message_timestamp_epoch = ?, last_message_sender = ? WHERE jid = ? AND last_message_id = ?`, prevID, prevText, prevTS, prevEpoch, prevSender, chatJID, messageID)
+	}
+
+	if err := tx.Commit(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	s.chatsVersion++
+	delete(s.chatRevisions, chatJID)
+	s.mu.Unlock()
+	invalidateHTTPCache()
 	return nil
 }
 
@@ -780,53 +1585,64 @@ func (s *UserDataStore) GetUnreadInboundMessages(chatJID string, messageIDs []st
 		return nil, err
 	}
 
-	log.Printf("[store] GetUnreadInboundMessages(%s) -> %d messages (%v)", chatJID, len(messages), time.Since(start))
+	if debugPerfLog {
+		log.Printf("[store] GetUnreadInboundMessages(%s) -> %d messages (%v)", chatJID, len(messages), time.Since(start))
+	}
 	return messages, nil
 }
 
 func (s *UserDataStore) MarkChatRead(chatJID string, messageIDs []string) (int, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.ensureMapsLocked()
 
 	start := time.Now()
 	if len(messageIDs) == 0 {
 		var unreadCount int
 		err := s.db.QueryRow(`SELECT unread_count FROM chats WHERE jid = ?`, chatJID).Scan(&unreadCount)
+		s.mu.Unlock()
 		return unreadCount, err
 	}
 
 	tx, err := s.db.Begin()
 	if err != nil {
+		s.mu.Unlock()
 		log.Printf("[store] MarkChatRead begin tx error : %v (%v) ", err, time.Since(start))
 		return 0, err
 	}
 	stmt, err := tx.Prepare(`UPDATE messages SET status = 'read', revision = ? WHERE chat_jid = ? AND id = ? AND is_from_me = 0 AND status != 'read'`)
 	if err != nil {
 		tx.Rollback()
+		s.mu.Unlock()
 		log.Printf("[store] MarkChatRead(%s) preparer errorr: %v (%v)", chatJID, err, time.Since(start))
 		return 0, err
 	}
 	defer stmt.Close()
 
 	updatedCount := int64(0)
+	var lastRev int64
 	for _, id := range messageIDs {
 		revision, err := nextMessageRevision(tx)
 		if err != nil {
 			tx.Rollback()
+			s.mu.Unlock()
 			return 0, err
 		}
 		result, err := stmt.Exec(revision, chatJID, id)
 		if err != nil {
 			tx.Rollback()
+			s.mu.Unlock()
 			log.Printf("[store] MarkChatRead(%s) update message %s error : %v (%v) ", chatJID, id, err, time.Since(start))
 			return 0, err
-
 		}
 		rowsAffected, err := result.RowsAffected()
 		if err != nil {
 			tx.Rollback()
+			s.mu.Unlock()
 			log.Printf("[store] MarkChatRead(%s) rows affected for message %s error : %v (%v) ", chatJID, id, err, time.Since(start))
 			return 0, err
+		}
+		if rowsAffected > 0 {
+			lastRev = revision
 		}
 		updatedCount += rowsAffected
 	}
@@ -837,21 +1653,42 @@ func (s *UserDataStore) MarkChatRead(chatJID string, messageIDs []string) (int, 
 		updated_at = ?
 		WHERE jid = ?`, updatedCount, time.Now().Format(time.RFC3339), chatJID); err != nil {
 		tx.Rollback()
+		s.mu.Unlock()
 		log.Printf("[store] MarkChatRead(%s) update chat error : %v (%v) ", chatJID, err, time.Since(start))
 		return 0, err
 	}
 	if err := tx.QueryRow(`SELECT unread_count FROM chats WHERE jid = ?`, chatJID).Scan(&unreadCount); err != nil {
 		tx.Rollback()
+		s.mu.Unlock()
 		log.Printf("[store] MarkChatRead(%s) unread count query error : %v (%v) ", chatJID, err, time.Since(start))
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
+		s.mu.Unlock()
 		log.Printf("[store] MarkChatRead(%s) commit error : %v (%v)", chatJID, err, time.Since(start))
 		return 0, err
 	}
-	log.Printf("[store] MarkChatRead(%s) -> %d messages, %d unread remaining (%v)", chatJID, updatedCount, unreadCount, time.Since(start))
+	if updatedCount > 0 {
+		if lastRev > s.chatRevisions[chatJID] {
+			s.chatRevisions[chatJID] = lastRev
+		}
+		s.chatsVersion++
+	}
+	s.mu.Unlock()
+	if updatedCount > 0 {
+		invalidateHTTPCache()
+		if eventBus != nil && eventBus.SubscriberCount() > 0 {
+			eventBus.Publish("read", map[string]any{
+				"chatId":      chatJID,
+				"unreadCount": unreadCount,
+				"messageIds":  messageIDs,
+			})
+		}
+	}
+	if debugPerfLog {
+		log.Printf("[store] MarkChatRead(%s) -> %d messages, %d unread remaining (%v)", chatJID, updatedCount, unreadCount, time.Since(start))
+	}
 	return unreadCount, nil
-
 }
 
 type messageCursor struct {
@@ -865,44 +1702,67 @@ type messageCursor struct {
 func (s *UserDataStore) GetMessages(chatJID string, limit int, before, after *messageCursor) ([]Message, bool, int64, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	s.initStmts()
 
-	start := time.Now()
 	var latestRevision int64
-	if err := s.db.QueryRow(`SELECT COALESCE(MAX(revision), 0) FROM messages WHERE chat_jid = ?`, chatJID).Scan(&latestRevision); err != nil {
+	if s.chatRevisions != nil {
+		if rev, ok := s.chatRevisions[chatJID]; ok {
+			latestRevision = rev
+		} else if err := s.db.QueryRow(`SELECT COALESCE(MAX(revision), 0) FROM messages WHERE chat_jid = ?`, chatJID).Scan(&latestRevision); err != nil {
+			return nil, false, 0, err
+		}
+	} else if err := s.db.QueryRow(`SELECT COALESCE(MAX(revision), 0) FROM messages WHERE chat_jid = ?`, chatJID).Scan(&latestRevision); err != nil {
 		return nil, false, 0, err
 	}
-	query := `SELECT id, sender_jid, text, timestamp, status, media_type, is_from_me, revision FROM messages WHERE chat_jid = ?`
-	args := []any{chatJID}
-	orderBy := ` ORDER BY timestamp_epoch DESC, id DESC`
+
+	// Fast short-circuit: nothing changed since caller's revision cursor
+	if after != nil && after.Mode == "after" && latestRevision <= after.Revision {
+		return []Message{}, false, latestRevision, nil
+	}
+
+	start := time.Now()
 	reverse := true
+	var rows *sql.Rows
+	var err error
 
 	if before != nil {
-		query += ` AND (timestamp_epoch < ? OR (timestamp_epoch = ? AND id < ?))`
-		args = append(args, before.TimestampEpoch, before.TimestampEpoch, before.ID)
-
+		if s.stmts.msgsBefore != nil {
+			rows, err = s.stmts.msgsBefore.Query(chatJID, before.TimestampEpoch, before.TimestampEpoch, before.ID, limit+1)
+		} else {
+			rows, err = s.db.Query(`SELECT id, sender_jid, text, timestamp, status, media_type, is_from_me, revision FROM messages WHERE chat_jid = ? AND (timestamp_epoch < ? OR (timestamp_epoch = ? AND id < ?)) ORDER BY timestamp_epoch DESC, id DESC LIMIT ?`,
+				chatJID, before.TimestampEpoch, before.TimestampEpoch, before.ID, limit+1)
+		}
 	} else if after != nil && after.Mode == "after" {
-		query += ` AND revision > ?`
-		args = append(args, after.Revision)
-		orderBy = ` ORDER BY revision ASC`
 		reverse = false
+		if s.stmts.msgsAfterRev != nil {
+			rows, err = s.stmts.msgsAfterRev.Query(chatJID, after.Revision, limit+1)
+		} else {
+			rows, err = s.db.Query(`SELECT id, sender_jid, text, timestamp, status, media_type, is_from_me, revision FROM messages WHERE chat_jid = ? AND revision > ? ORDER BY revision ASC LIMIT ?`,
+				chatJID, after.Revision, limit+1)
+		}
 	} else if after != nil && after.Mode == "afterTime" {
-		query += ` AND (timestamp_epoch > ? OR (timestamp_epoch = ? AND id > ?))`
-		args = append(args, after.TimestampEpoch, after.TimestampEpoch, after.ID)
-		orderBy = ` ORDER BY timestamp_epoch ASC, id ASC`
 		reverse = false
+		if s.stmts.msgsAfterTime != nil {
+			rows, err = s.stmts.msgsAfterTime.Query(chatJID, after.TimestampEpoch, after.TimestampEpoch, after.ID, limit+1)
+		} else {
+			rows, err = s.db.Query(`SELECT id, sender_jid, text, timestamp, status, media_type, is_from_me, revision FROM messages WHERE chat_jid = ? AND (timestamp_epoch > ? OR (timestamp_epoch = ? AND id > ?)) ORDER BY timestamp_epoch ASC, id ASC LIMIT ?`,
+				chatJID, after.TimestampEpoch, after.TimestampEpoch, after.ID, limit+1)
+		}
+	} else {
+		if s.stmts.msgsLatest != nil {
+			rows, err = s.stmts.msgsLatest.Query(chatJID, limit+1)
+		} else {
+			rows, err = s.db.Query(`SELECT id, sender_jid, text, timestamp, status, media_type, is_from_me, revision FROM messages WHERE chat_jid = ? ORDER BY timestamp_epoch DESC, id DESC LIMIT ?`,
+				chatJID, limit+1)
+		}
 	}
-	query += orderBy
-	query += ` LIMIT ?`
-	args = append(args, limit+1)
-
-	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		log.Printf("[store] GetMessages(%s) query error: %v (%v)", chatJID, err, time.Since(start))
 		return nil, false, 0, err
 	}
 	defer rows.Close()
 
-	var messages []Message
+	messages := make([]Message, 0, limit+1)
 	for rows.Next() {
 		var m Message
 		var mediaType sql.NullString
@@ -916,7 +1776,9 @@ func (s *UserDataStore) GetMessages(chatJID string, limit int, before, after *me
 			m.MediaType = mediaType.String
 		}
 		m.IsFromMe = intToBool(isFromMe)
-		m.ChatJID = chatJID
+		if m.Revision > latestRevision {
+			latestRevision = m.Revision
+		}
 		messages = append(messages, m)
 	}
 	if err := rows.Err(); err != nil {
@@ -930,7 +1792,9 @@ func (s *UserDataStore) GetMessages(chatJID string, limit int, before, after *me
 	if reverse {
 		slices.Reverse(messages)
 	}
-	log.Printf("[store] GetMessages(%s) -> %d messages (%v)", chatJID, len(messages), time.Since(start))
+	if debugPerfLog {
+		log.Printf("[store] GetMessages(%s) -> %d messages (%v)", chatJID, len(messages), time.Since(start))
+	}
 	return messages, hasMore, latestRevision, nil
 }
 
@@ -941,88 +1805,241 @@ func nextMessageRevision(tx *sql.Tx) (int64, error) {
 }
 
 func (s *UserDataStore) UpdateMessageStatus(messageIDs []string, status string) error {
+	if len(messageIDs) == 0 {
+		return nil
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.ensureMapsLocked()
 
 	start := time.Now()
 	tx, err := s.db.Begin()
 	if err != nil {
+		s.mu.Unlock()
 		log.Printf("[store] UpdateMessageStatus begin tx error: %v (%v)", err, time.Since(start))
 		return err
 	}
-	stmt, err := tx.Prepare(`UPDATE messages SET status = ?, revision = ? WHERE id = ? AND status != ?`)
+	stmt, err := tx.Prepare(`UPDATE messages SET status = ?, revision = ? WHERE id = ? AND status != ? RETURNING chat_jid`)
 	if err != nil {
 		log.Printf("[store] UpdateMessageStatus prepare error: %v (%v)", err, time.Since(start))
 		tx.Rollback()
+		s.mu.Unlock()
 		return err
 	}
 	defer stmt.Close()
+
+	updatedByChat := map[string][]string{}
+	maxRevByChat := map[string]int64{}
 
 	for _, id := range messageIDs {
 		revision, err := nextMessageRevision(tx)
 		if err != nil {
 			tx.Rollback()
+			s.mu.Unlock()
 			return err
 		}
-		if _, err := stmt.Exec(status, revision, id, status); err != nil {
+		var chatJID string
+		err = stmt.QueryRow(status, revision, id, status).Scan(&chatJID)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
 			log.Printf("[store] UpdateMessageStatus exec for %s error: %v (%v)", id, err, time.Since(start))
 			tx.Rollback()
+			s.mu.Unlock()
 			return err
+		}
+		updatedByChat[chatJID] = append(updatedByChat[chatJID], id)
+		if revision > maxRevByChat[chatJID] {
+			maxRevByChat[chatJID] = revision
 		}
 	}
 	if err := tx.Commit(); err != nil {
+		s.mu.Unlock()
 		log.Printf("[store] UpdateMessageStatus commit error: %v (%v)", err, time.Since(start))
 		return err
+	}
+	if len(updatedByChat) > 0 {
+		for chatJID, rev := range maxRevByChat {
+			if rev > s.chatRevisions[chatJID] {
+				s.chatRevisions[chatJID] = rev
+			}
+		}
+		s.chatsVersion++
+	}
+	s.mu.Unlock()
+
+	if len(updatedByChat) > 0 {
+		invalidateHTTPCache()
+		if eventBus != nil && eventBus.SubscriberCount() > 0 {
+			for chatJID, ids := range updatedByChat {
+				eventBus.Publish("status", map[string]any{
+					"chatId":       chatJID,
+					"messageIds":   ids,
+					"status":       status,
+					"latestCursor": latestRevisionCursor(maxRevByChat[chatJID]),
+				})
+			}
+		}
 	}
 	return nil
 }
 
 func (s *UserDataStore) UpsertContact(contact User) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.ensureMapsLocked()
 
 	start := time.Now()
+	sortName, isSaved := computeContactSortFields(contact)
 	_, err := s.db.Exec(
-		`INSERT INTO contacts (jid, name, avatar, push_name, status) VALUES (?, ?, ?, ?, ?) ON CONFLICT(jid) DO UPDATE SET name=COALESCE(NULLIF(EXCLUDED.name, ''), name), avatar=COALESCE(NULLIF(EXCLUDED.avatar, ''), avatar), push_name=COALESCE(NULLIF(EXCLUDED.push_name, ''), push_name), status=COALESCE(NULLIF(EXCLUDED.status, ''), status)`,
-		contact.ID, contact.Name, contact.Avatar, contact.PushName, contact.Status,
+		`INSERT INTO contacts (jid, name, avatar, push_name, status, sort_name, is_saved)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(jid) DO UPDATE SET
+			name = COALESCE(NULLIF(EXCLUDED.name, ''), name),
+			avatar = COALESCE(NULLIF(EXCLUDED.avatar, ''), avatar),
+			push_name = COALESCE(NULLIF(EXCLUDED.push_name, ''), push_name),
+			status = COALESCE(NULLIF(EXCLUDED.status, ''), status),
+			sort_name = COALESCE(NULLIF(COALESCE(NULLIF(EXCLUDED.name, ''), name), ''), NULLIF(COALESCE(NULLIF(EXCLUDED.push_name, ''), push_name), ''), contacts.jid),
+			is_saved = CASE WHEN COALESCE(NULLIF(EXCLUDED.name, ''), name) != '' THEN 1 ELSE 0 END`,
+		contact.ID, contact.Name, contact.Avatar, contact.PushName, contact.Status, sortName, isSaved,
 	)
 	if err != nil {
+		s.mu.Unlock()
 		log.Printf("[store] UpsertContact(%s) error: %v (%v)", contact.ID, err, time.Since(start))
+		return err
 	}
-	return err
+	s.contactsVersion++
+	s.chatsVersion++
+	s.totalContPlus1.Store(0)
+	s.mu.Unlock()
+	invalidateHTTPCache()
+	if eventBus != nil {
+		eventBus.Publish("contacts_updated", map[string]string{"id": contact.ID})
+	}
+	return nil
 }
+
 func (s *UserDataStore) GetContacts() ([]User, error) {
+	page, err := s.GetContactsPage("", 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	return page.Contacts, nil
+}
+
+func (s *UserDataStore) GetContactsPage(query string, limit, offset int) (ContactsPage, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	start := time.Now()
-	rows, err := s.db.Query(`SELECT jid, name, avatar, push_name, status FROM contacts`)
+	q := strings.TrimSpace(query)
+
+	var rows *sql.Rows
+	var err error
+	if q == "" && limit > 0 {
+		s.initStmts()
+		if s.stmts.contactsDefaultPg != nil {
+			rows, err = s.stmts.contactsDefaultPg.Query(limit+1, offset)
+		}
+	}
+	if rows == nil && err == nil {
+		var sqlStr string
+		var args []any
+		if q == "" {
+			sqlStr = `SELECT jid, name, avatar, push_name, status, is_saved FROM contacts ORDER BY is_saved DESC, sort_name COLLATE NOCASE, jid`
+		} else {
+			like := "%" + escapeLike(q) + "%"
+			sqlStr = `SELECT jid, name, avatar, push_name, status, is_saved FROM contacts WHERE sort_name LIKE ? ESCAPE '\' COLLATE NOCASE OR push_name LIKE ? ESCAPE '\' COLLATE NOCASE OR jid LIKE ? ESCAPE '\' COLLATE NOCASE ORDER BY is_saved DESC, sort_name COLLATE NOCASE, jid`
+			args = append(args, like, like, like)
+		}
+		if limit > 0 {
+			sqlStr += ` LIMIT ? OFFSET ?`
+			args = append(args, limit+1, offset)
+		}
+
+		rows, err = s.db.Query(sqlStr, args...)
+	}
 	if err != nil {
-		log.Printf("[store] GetContacts query error: %v (%v)", err, time.Since(start))
-		return nil, err
+		log.Printf("[store] GetContactsPage query error: %v (%v)", err, time.Since(start))
+		return ContactsPage{}, err
 	}
 	defer rows.Close()
 
-	var contacts []User
+	capHint := limit
+	if capHint <= 0 {
+		capHint = 64
+	}
+	contacts := make([]User, 0, capHint)
 	for rows.Next() {
 		var u User
-		if err := rows.Scan(&u.ID, &u.Name, &u.Avatar, &u.PushName, &u.Status); err != nil {
-			log.Printf("[store] GetContacts row scan error: %v (%v)", err, time.Since(start))
-			return nil, err
+		var name, avatar, pushName, status sql.NullString
+		var isSaved sql.NullInt64
+		if err := rows.Scan(&u.ID, &name, &avatar, &pushName, &status, &isSaved); err != nil {
+			log.Printf("[store] GetContactsPage row scan error: %v (%v)", err, time.Since(start))
+			return ContactsPage{}, err
+		}
+		if name.Valid {
+			u.Name = name.String
+		}
+		if avatar.Valid {
+			u.Avatar = avatar.String
+		}
+		if pushName.Valid {
+			u.PushName = pushName.String
+		}
+		if status.Valid {
+			u.Status = status.String
+		}
+		u.IsSaved = (isSaved.Valid && isSaved.Int64 == 1) || u.Name != ""
+		if phone := phoneNumberFromJID(u.ID); phone != "" {
+			u.PhoneNumber = phone
 		}
 		contacts = append(contacts, u)
 	}
 	if err := rows.Err(); err != nil {
-		log.Printf("[store] GetContacts rows iteration error: %v (%v)", err, time.Since(start))
-		return nil, err
+		return ContactsPage{}, err
 	}
-	log.Printf("[store] GetContacts -> %d contacts (%v)", len(contacts), time.Since(start))
-	return contacts, nil
+
+	hasMore := false
+	if limit > 0 && len(contacts) > limit {
+		hasMore = true
+		contacts = contacts[:limit]
+	}
+
+	total := len(contacts)
+	if limit > 0 {
+		if q == "" {
+			if cached := s.totalContPlus1.Load(); cached > 0 {
+				total = int(cached - 1)
+			} else if err := s.db.QueryRow(`SELECT COUNT(*) FROM contacts`).Scan(&total); err == nil {
+				s.totalContPlus1.Store(int64(total) + 1)
+			}
+		} else if hasMore {
+			total = offset + len(contacts) + 1
+		} else {
+			total = offset + len(contacts)
+		}
+	}
+
+	var nextOffset *int
+	if hasMore {
+		next := offset + len(contacts)
+		nextOffset = &next
+	}
+
+	if debugPerfLog {
+		log.Printf("[store] GetContactsPage -> %d contacts (%v)", len(contacts), time.Since(start))
+	}
+	return ContactsPage{
+		Contacts:   contacts,
+		Total:      total,
+		HasMore:    hasMore,
+		NextOffset: nextOffset,
+	}, nil
 }
 
 func (s *UserDataStore) SetChatAvatar(jid, avatar string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.ensureMapsLocked()
 
 	start := time.Now()
 	_, err := s.db.Exec(
@@ -1035,41 +2052,55 @@ func (s *UserDataStore) SetChatAvatar(jid, avatar string) error {
 		jid,
 	)
 	if err != nil {
+		s.mu.Unlock()
 		log.Printf("[store] SetChatAvatar(%s) error: %v (%v)", jid, err, time.Since(start))
+		return err
 	}
-	return err
+	s.chatsVersion++
+	s.mu.Unlock()
+	invalidateHTTPCache()
+	if eventBus != nil {
+		eventBus.Publish("chats_updated", map[string]string{"chatId": jid})
+	}
+	return nil
 }
 
 func (s *UserDataStore) SetContactAvatar(jid, avatar string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.ensureMapsLocked()
 
 	start := time.Now()
 	_, err := s.db.Exec(
-		`INSERT INTO contacts (jid, avatar)
-		VALUES (?, ?)
+		`INSERT INTO contacts (jid, avatar, sort_name, is_saved)
+		VALUES (?, ?, ?, 0)
 		ON CONFLICT(jid) DO UPDATE SET
 			avatar = excluded.avatar`,
 		jid,
 		avatar,
+		jid,
 	)
 	if err != nil {
+		s.mu.Unlock()
 		log.Printf("[store] SetContactAvatar(%s) error: %v (%v)", jid, err, time.Since(start))
+		return err
 	}
-	return err
+	s.contactsVersion++
+	s.chatsVersion++
+	s.totalContPlus1.Store(0)
+	s.mu.Unlock()
+	invalidateHTTPCache()
+	if eventBus != nil {
+		eventBus.Publish("contacts_updated", map[string]string{"id": jid})
+	}
+	return nil
 }
 
 // SearchMessages performs full-text search across messages with optional filters.
-// q is the FTS5 query string (supports AND, OR, NOT, "exact phrase").
-// Filters: senderJID, mediaType, and afterTS are optional (pass empty string to skip).
-// Returns up to limit results starting at offset.
 func (s *UserDataStore) SearchMessages(q, senderJID, mediaType, afterTS string, limit, offset int) ([]Message, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	start := time.Now()
-	log.Printf("[store] SearchMessages q=%q sender=%q media=%q after=%q limit=%d offset=%d", q, senderJID, mediaType, afterTS, limit, offset)
-
 	var afterEpoch int64
 	if afterTS != "" {
 		var err error
@@ -1115,7 +2146,9 @@ func (s *UserDataStore) SearchMessages(q, senderJID, mediaType, afterTS string, 
 		log.Printf("[store] SearchMessages rows iteration error: %v (%v)", err, time.Since(start))
 		return nil, err
 	}
-	log.Printf("[store] SearchMessages -> %d results (%v)", len(messages), time.Since(start))
+	if debugPerfLog {
+		log.Printf("[store] SearchMessages -> %d results (%v)", len(messages), time.Since(start))
+	}
 	return messages, nil
 }
 
@@ -1132,10 +2165,29 @@ func intToBool(i int) bool {
 
 func (s *UserDataStore) GetMessagesAnchoredAtOldestUnread(chatJID string, limit int) ([]Message, bool, bool, int64, error) {
 	s.mu.RLock()
+	s.initStmts()
+
+	var latestRevision int64
+	if s.chatRevisions != nil {
+		if rev, ok := s.chatRevisions[chatJID]; ok {
+			latestRevision = rev
+		} else if err := s.db.QueryRow(`SELECT COALESCE(MAX(revision), 0) FROM messages WHERE chat_jid = ?`, chatJID).Scan(&latestRevision); err != nil {
+			s.mu.RUnlock()
+			return nil, false, false, 0, err
+		}
+	} else if err := s.db.QueryRow(`SELECT COALESCE(MAX(revision), 0) FROM messages WHERE chat_jid = ?`, chatJID).Scan(&latestRevision); err != nil {
+		s.mu.RUnlock()
+		return nil, false, false, 0, err
+	}
+
 	var anchorID string
 	var anchorEpoch int64
+	var err error
 
-	err := s.db.QueryRow(`
+	if s.stmts.oldestUnread != nil {
+		err = s.stmts.oldestUnread.QueryRow(chatJID).Scan(&anchorID, &anchorEpoch)
+	} else {
+		err = s.db.QueryRow(`
 		SELECT id, timestamp_epoch
 		FROM messages
 		WHERE chat_jid = ?
@@ -1143,11 +2195,12 @@ func (s *UserDataStore) GetMessagesAnchoredAtOldestUnread(chatJID string, limit 
 		AND status != 'read'
 		ORDER BY timestamp_epoch ASC, id ASC
 		LIMIT 1`, chatJID).Scan(&anchorID, &anchorEpoch)
+	}
 
 	if errors.Is(err, sql.ErrNoRows) {
 		s.mu.RUnlock()
-		messages, hasMore, latestRevision, err := s.GetMessages(chatJID, limit, nil, nil)
-		return messages, hasMore, false, latestRevision, err
+		messages, hasMore, rev, err := s.GetMessages(chatJID, limit, nil, nil)
+		return messages, hasMore, false, rev, err
 	}
 
 	if err != nil {
@@ -1157,11 +2210,6 @@ func (s *UserDataStore) GetMessagesAnchoredAtOldestUnread(chatJID string, limit 
 
 	defer s.mu.RUnlock()
 
-	var latestRevision int64
-	if err := s.db.QueryRow(`
-		SELECT COALESCE(MAX(revision), 0) FROM messages where chat_jid = ? `, chatJID).Scan(&latestRevision); err != nil {
-		return nil, false, false, 0, err
-	}
 	beforeLimit := limit / 2
 	afterLimit := limit - beforeLimit
 
@@ -1176,27 +2224,37 @@ func (s *UserDataStore) GetMessagesAnchoredAtOldestUnread(chatJID string, limit 
 	}
 
 	messages := append(older, newer...)
+	for _, m := range messages {
+		if m.Revision > latestRevision {
+			latestRevision = m.Revision
+		}
+	}
 	return messages, hasOlder, hasNewer, latestRevision, nil
-
 }
 
 func (s *UserDataStore) getMessagesBeforeAnchor(chatJID string, anchorEpoch int64, anchorID string, limit int) ([]Message, bool, error) {
 	if limit <= 0 {
 		return []Message{}, false, nil
 	}
-	rows, err := s.db.Query(`
+	var rows *sql.Rows
+	var err error
+	if s.stmts.msgsBefore != nil {
+		rows, err = s.stmts.msgsBefore.Query(chatJID, anchorEpoch, anchorEpoch, anchorID, limit+1)
+	} else {
+		rows, err = s.db.Query(`
 		SELECT id, sender_jid, text, timestamp, status, media_type, is_from_me, revision
 		FROM messages
 		WHERE chat_jid = ?
 		  AND (timestamp_epoch < ? OR (timestamp_epoch = ? AND id < ?))
 		ORDER BY timestamp_epoch DESC, id DESC
 		LIMIT ?`,
-		chatJID, anchorEpoch, anchorEpoch, anchorID, limit+1)
+			chatJID, anchorEpoch, anchorEpoch, anchorID, limit+1)
+	}
 	if err != nil {
 		return nil, false, err
 	}
 	defer rows.Close()
-	messages, err := scanMessageRows(rows, chatJID)
+	messages, err := scanMessageRows(rows)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1213,19 +2271,25 @@ func (s *UserDataStore) getMessagesFromAnchor(chatJID string, anchorEpoch int64,
 		return []Message{}, false, nil
 	}
 
-	rows, err := s.db.Query(`
+	var rows *sql.Rows
+	var err error
+	if s.stmts.msgsFromAnchor != nil {
+		rows, err = s.stmts.msgsFromAnchor.Query(chatJID, anchorEpoch, anchorEpoch, anchorID, limit+1)
+	} else {
+		rows, err = s.db.Query(`
 		SELECT id, sender_jid, text, timestamp, status, media_type, is_from_me, revision
 		FROM messages
 		WHERE chat_jid = ?
 		  AND (timestamp_epoch > ? OR (timestamp_epoch = ? AND id >= ?))
 		ORDER BY timestamp_epoch ASC, id ASC
 		LIMIT ?`, chatJID, anchorEpoch, anchorEpoch, anchorID, limit+1)
+	}
 	if err != nil {
 		return nil, false, err
 	}
 	defer rows.Close()
 
-	messages, err := scanMessageRows(rows, chatJID)
+	messages, err := scanMessageRows(rows)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1237,8 +2301,7 @@ func (s *UserDataStore) getMessagesFromAnchor(chatJID string, anchorEpoch int64,
 	return messages, hasNewer, nil
 }
 
-func scanMessageRows(rows *sql.Rows, chatJID string) ([]Message, error) {
-
+func scanMessageRows(rows *sql.Rows) ([]Message, error) {
 	var messages []Message
 	for rows.Next() {
 		var message Message
@@ -1256,7 +2319,6 @@ func scanMessageRows(rows *sql.Rows, chatJID string) ([]Message, error) {
 		); err != nil {
 			return nil, err
 		}
-		message.ChatJID = chatJID
 		message.IsFromMe = intToBool(isFromMe)
 		if mediaType.Valid {
 			message.MediaType = mediaType.String
@@ -1267,5 +2329,4 @@ func scanMessageRows(rows *sql.Rows, chatJID string) ([]Message, error) {
 		return nil, err
 	}
 	return messages, nil
-
 }

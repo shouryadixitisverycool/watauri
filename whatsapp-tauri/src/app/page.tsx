@@ -1,101 +1,178 @@
 "use client";
 
-import dynamic from "next/dynamic";
-import { useEffect, useRef, useState } from "react";
-
-const AuthenticatedShell = dynamic(() => import("./components/authenticated-shell"), {
-  ssr: false,
-  loading: () => <main className="h-full w-full bg-[#141414]" />,
-});
-
-const API_BASE = "http://localhost:8090";
-
-type AuthStatusResponse = {
-  status: string;
-  qr: string;
-};
-
-async function getAuthStatus(): Promise<AuthStatusResponse> {
-  const response = await fetch(`${API_BASE}/api/auth/status`);
-  if (!response.ok) throw new Error(`auth status failed: ${response.status}`);
-  return response.json();
-}
-
-async function startAuth(): Promise<AuthStatusResponse> {
-  const response = await fetch(`${API_BASE}/api/auth/start`, { method: "POST" });
-  if (!response.ok) throw new Error(`auth start failed: ${response.status}`);
-  return response.json();
-}
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import AuthenticatedShell from "./components/authenticated-shell";
+import { clearCommonGroupsCache } from "./components/tab-active-panel/chat-info-panel";
+import {
+  BackendBootstrap,
+  clearBackendClientCaches,
+  getBackendAuthStatus,
+  getBackendBootstrap,
+  readBootstrapSnapshot,
+  startBackendAuth,
+  subscribeBackendEvents,
+  writeBootstrapSnapshot,
+} from "./backend";
 
 export default function Home() {
-  const [connected, setConnected] = useState(false);
+  const [bootstrap, setBootstrap] = useState<BackendBootstrap | null>(null);
+  const [connected, setConnected] = useState<boolean>(false);
+  const [authChecked, setAuthChecked] = useState<boolean>(false);
   const [qrCode, setQrCode] = useState<string | null>(null);
   const [status, setStatus] = useState("connecting");
-  const pollingRef = useRef(false);
+  const connectedRef = useRef(false);
+  connectedRef.current = connected;
+
+  // Hydrate cached snapshot synchronously before paint without causing SSR mismatch
+  useLayoutEffect(() => {
+    const snapshot = readBootstrapSnapshot();
+    if (snapshot) {
+      setBootstrap(snapshot);
+      setConnected(true);
+      setAuthChecked(true);
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let fallbackPoll: ReturnType<typeof setInterval> | null = null;
+    let sseUp = false;
+    let loadingBootstrap = false;
+    const controller = new AbortController();
 
-    async function init() {
+    const stopFallbackPoll = () => {
+      if (fallbackPoll) {
+        clearInterval(fallbackPoll);
+        fallbackPoll = null;
+      }
+    };
+
+    const startFallbackPoll = () => {
+      stopFallbackPoll();
+      fallbackPoll = setInterval(async () => {
+        if (!active || sseUp || connectedRef.current) return;
+        try {
+          const result = await getBackendAuthStatus();
+          if (!active) return;
+          if (result.qr) setQrCode(result.qr);
+          setStatus(result.status);
+          if (result.status === "connected") {
+            stopFallbackPoll();
+            void loadBootstrap();
+          }
+        } catch {
+          setStatus("waiting for backend");
+        }
+      }, 2500);
+    };
+
+    const handleUnauthenticated = (nextStatus: string, nextQr?: string) => {
+      clearBackendClientCaches();
+      clearCommonGroupsCache();
+      setBootstrap(null);
+      setConnected(false);
+      setAuthChecked(true);
+      setQrCode(nextQr || null);
+      setStatus(nextStatus);
+      startFallbackPoll();
+    };
+
+    async function loadBootstrap() {
+      if (loadingBootstrap) return;
+      loadingBootstrap = true;
       try {
-        const initial = await getAuthStatus();
+        const data = await getBackendBootstrap(controller.signal);
         if (!active) return;
 
-        if (initial.status === "connected") {
+        if (data.status === "connected") {
+          stopFallbackPoll();
+          writeBootstrapSnapshot(data);
+          setBootstrap(data);
           setConnected(true);
+          setAuthChecked(true);
           return;
         }
 
-        if (initial.qr) setQrCode(initial.qr);
+        handleUnauthenticated(data.status, data.qr);
 
-        if (initial.status === "unauthenticated") {
-          const started = await startAuth();
+        if (data.status === "unauthenticated") {
+          const started = await startBackendAuth();
           if (!active) return;
           if (started.qr) setQrCode(started.qr);
           setStatus(started.status);
-        } else {
-          setStatus(initial.status);
         }
-
-        pollingRef.current = true;
       } catch {
-        if (!active) return;
+        if (!active || controller.signal.aborted) return;
         setStatus("waiting for backend");
-        retryTimer = setTimeout(() => void init(), 1000);
+        if (!connectedRef.current) {
+          setAuthChecked(true);
+        }
+        if (retryTimer) clearTimeout(retryTimer);
+        retryTimer = setTimeout(() => void loadBootstrap(), 500);
+      } finally {
+        loadingBootstrap = false;
       }
     }
 
-    void init();
-
-    const interval = setInterval(async () => {
-      if (!active || !pollingRef.current) return;
-      try {
-        const result = await getAuthStatus();
-        if (!active) return;
-        if (result.qr) setQrCode(result.qr);
-        setStatus(result.status);
-        if (result.status === "connected") {
-          pollingRef.current = false;
-          setConnected(true);
+    // Keep one lifetime auth SSE subscription for both pairing and logout/unpair transitions
+    const unsubscribeSSE = subscribeBackendEvents({
+      onConnectionChange(isConnected) {
+        sseUp = isConnected;
+        if (isConnected && !connectedRef.current && active) {
+          void getBackendAuthStatus()
+            .then((result) => {
+              if (!active) return;
+              if (result.qr) setQrCode(result.qr);
+              setStatus(result.status);
+              if (result.status === "connected") {
+                stopFallbackPoll();
+                void loadBootstrap();
+              }
+            })
+            .catch(() => {});
         }
-      } catch {
-        setStatus("waiting for backend");
-      }
-    }, 2000);
+      },
+      onAuth(payload) {
+        if (!active) return;
+        if (payload.qr) setQrCode(payload.qr);
+        setStatus(payload.status);
+        if (payload.status === "connected") {
+          stopFallbackPoll();
+          void loadBootstrap();
+        } else if (payload.status === "unauthenticated") {
+          handleUnauthenticated("unauthenticated", payload.qr);
+          void startBackendAuth()
+            .then((started) => {
+              if (!active) return;
+              if (started.qr) setQrCode(started.qr);
+              setStatus(started.status);
+            })
+            .catch(() => {});
+        }
+      },
+    });
+
+    void loadBootstrap();
 
     return () => {
       active = false;
+      controller.abort();
       if (retryTimer) clearTimeout(retryTimer);
-      clearInterval(interval);
+      stopFallbackPoll();
+      unsubscribeSSE();
     };
   }, []);
 
-  if (!connected) {
-    return <LoginScreen qrCode={qrCode} status={status} />;
+  if (connected) {
+    return <AuthenticatedShell initialBootstrap={bootstrap} />;
   }
 
-  return <AuthenticatedShell />;
+  if (!authChecked) {
+    return <main className="h-full w-full bg-[#141414]" />;
+  }
+
+  return <LoginScreen qrCode={qrCode} status={status} />;
 }
 
 function LoginScreen({ qrCode, status }: { qrCode: string | null; status: string }) {

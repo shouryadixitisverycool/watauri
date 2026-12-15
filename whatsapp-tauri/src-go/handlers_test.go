@@ -1,13 +1,18 @@
 package main
 
 import (
+	"bufio"
+	"compress/gzip"
+	"context"
 	"database/sql"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newTestStore(t *testing.T) {
@@ -307,5 +312,301 @@ func TestMigrateBackfillsExistingMessageMetadata(t *testing.T) {
 	var epoch int64
 	if err := db.QueryRow(`SELECT timestamp_epoch FROM messages WHERE id = 'm1'`).Scan(&epoch); err != nil || epoch == 0 {
 		t.Fatalf("epoch = %d, err = %v", epoch, err)
+	}
+}
+
+func TestChatsPaginationDetailsCommonGroupsAndETag(t *testing.T) {
+	newTestStore(t)
+	invalidateHTTPCache()
+
+	_ = store.UpsertContact(User{ID: "1001@s.whatsapp.net", Name: "Alice", Avatar: "https://example.com/a.jpg", Status: "online"})
+	_ = store.UpsertContact(User{ID: "2002@lid", PushName: "BobPush"})
+	_ = store.UpsertJIDMapping("2002@lid", "1001@s.whatsapp.net")
+
+	_ = store.UpsertChat(Chat{ID: "1001@s.whatsapp.net", IsGroup: false})
+	_ = store.UpsertChat(Chat{ID: "g1@g.us", Name: ptr("Core Team"), IsGroup: true})
+	_ = store.UpsertChatParticipant("g1@g.us", "2002@lid", 1)
+
+	_ = store.InsertMessage(Message{
+		ID: "msg-1", ChatJID: "1001@s.whatsapp.net", SenderID: "1001@s.whatsapp.net",
+		Text: "Hi there", Timestamp: "2026-07-21T10:00:00Z", Status: "received",
+	})
+	_ = store.InsertMessage(Message{
+		ID: "msg-2", ChatJID: "g1@g.us", SenderID: "2002@lid",
+		Text: "Group ping", Timestamp: "2026-07-21T10:05:00Z", Status: "received",
+	})
+
+	// Paginated chats omit participants in summary mode and return gzip + ETag
+	req := httptest.NewRequest(http.MethodGet, "/api/chats?limit=1&paginated=1", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	handleChats(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	etag := rec.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("missing ETag header on /api/chats")
+	}
+
+	var body io.Reader = rec.Body
+	if rec.Header().Get("Content-Encoding") == "gzip" {
+		gr, err := gzip.NewReader(rec.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer gr.Close()
+		body = gr
+	}
+	var page ChatsPage
+	if err := json.NewDecoder(body).Decode(&page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Chats) != 1 || page.Chats[0].ID != "g1@g.us" || !page.HasMore || len(page.Chats[0].Participants) != 0 {
+		t.Fatalf("unexpected chats page: %+v", page)
+	}
+	if page.Chats[0].LastMessage == nil || page.Chats[0].LastMessage.SenderName != "Alice" {
+		t.Fatalf("expected resolved senderName Alice on group lastMessage, got %+v", page.Chats[0].LastMessage)
+	}
+
+	// Conditional ETag returns 304 Not Modified with empty body
+	req304 := httptest.NewRequest(http.MethodGet, "/api/chats?limit=1&paginated=1", nil)
+	req304.Header.Set("If-None-Match", etag)
+	rec304 := httptest.NewRecorder()
+	handleChats(rec304, req304)
+	if rec304.Code != http.StatusNotModified || rec304.Body.Len() != 0 {
+		t.Fatalf("conditional status = %d, len = %d", rec304.Code, rec304.Body.Len())
+	}
+
+	// Chat details for group returns resolved participant
+	recDetails := httptest.NewRecorder()
+	handleMessages(recDetails, httptest.NewRequest(http.MethodGet, "/api/chats/g1@g.us/details", nil))
+	if recDetails.Code != http.StatusOK {
+		t.Fatalf("details status = %d", recDetails.Code)
+	}
+	var details ChatDetails
+	if err := json.NewDecoder(recDetails.Body).Decode(&details); err != nil {
+		t.Fatal(err)
+	}
+	if !details.IsGroup || len(details.Participants) != 1 || details.Participants[0].Name != "Alice" {
+		t.Fatalf("unexpected group details: %+v", details)
+	}
+
+	// Common groups resolves LID mapping cleanly
+	recCG := httptest.NewRecorder()
+	handleMessages(recCG, httptest.NewRequest(http.MethodGet, "/api/chats/1001@s.whatsapp.net/common-groups", nil))
+	if recCG.Code != http.StatusOK {
+		t.Fatalf("common-groups status = %d", recCG.Code)
+	}
+	var commonGroups []Chat
+	if err := json.NewDecoder(recCG.Body).Decode(&commonGroups); err != nil {
+		t.Fatal(err)
+	}
+	if len(commonGroups) != 1 || commonGroups[0].ID != "g1@g.us" {
+		t.Fatalf("unexpected common groups: %+v", commonGroups)
+	}
+}
+
+func TestBootstrapAndContactsPagination(t *testing.T) {
+	newTestStore(t)
+	invalidateHTTPCache()
+	oldWA := wa
+	wa = &WAManager{status: "connected", store: store}
+	t.Cleanup(func() { wa = oldWA })
+
+	_, _ = store.UpsertContactsBatch([]User{
+		{ID: "1@s.whatsapp.net", Name: "Zoe"},
+		{ID: "2@s.whatsapp.net", Name: "Aaron"},
+		{ID: "3@lid", PushName: "Charlie"},
+	})
+	_ = store.InsertMessage(Message{
+		ID: "b1", ChatJID: "2@s.whatsapp.net", SenderID: "2@s.whatsapp.net",
+		Text: "Bootstrap hello", Timestamp: "2026-07-21T11:00:00Z", Status: "received",
+	})
+
+	rec := httptest.NewRecorder()
+	handleBootstrap(rec, httptest.NewRequest(http.MethodGet, "/api/bootstrap?chatLimit=10&prefetchChats=2&prefetchMessages=10", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bootstrap status = %d", rec.Code)
+	}
+	var boot BootstrapResponse
+	if err := json.NewDecoder(rec.Body).Decode(&boot); err != nil {
+		t.Fatal(err)
+	}
+	if boot.Status != "connected" || len(boot.Chats) != 1 || len(boot.PrefetchedMessages["2@s.whatsapp.net"].Messages) != 1 {
+		t.Fatalf("unexpected bootstrap payload: %+v", boot)
+	}
+
+	recContacts := httptest.NewRecorder()
+	handleContacts(recContacts, httptest.NewRequest(http.MethodGet, "/api/contacts?limit=2&paginated=1", nil))
+	var contacts ContactsPage
+	if err := json.NewDecoder(recContacts.Body).Decode(&contacts); err != nil {
+		t.Fatal(err)
+	}
+	if len(contacts.Contacts) != 2 || !contacts.HasMore || contacts.Contacts[0].Name != "Aaron" {
+		t.Fatalf("unexpected contacts page: %+v", contacts)
+	}
+
+	recSearch := httptest.NewRecorder()
+	handleContacts(recSearch, httptest.NewRequest(http.MethodGet, "/api/contacts?q=zoe&limit=10&paginated=1", nil))
+	var searched ContactsPage
+	if err := json.NewDecoder(recSearch.Body).Decode(&searched); err != nil {
+		t.Fatal(err)
+	}
+	if len(searched.Contacts) != 1 || searched.Contacts[0].Name != "Zoe" {
+		t.Fatalf("unexpected searched contacts: %+v", searched)
+	}
+}
+
+func TestSSEEventsStreamsLiveMessage(t *testing.T) {
+	newTestStore(t)
+	oldBus := eventBus
+	eventBus = newEventBus()
+	t.Cleanup(func() { eventBus = oldBus })
+
+	srv := httptest.NewServer(withCORS(handleEvents))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	reader := bufio.NewReader(resp.Body)
+	// Read initial ": connected" line
+	line, err := reader.ReadString('\n')
+	if err != nil || !strings.Contains(line, "connected") {
+		t.Fatalf("initial SSE line = %q, err = %v", line, err)
+	}
+
+	if err := store.InsertMessage(Message{
+		ID: "sse-1", ChatJID: "c1", SenderID: "s1",
+		Text: "instant sse", Timestamp: "2026-07-21T12:00:00Z", Status: "received",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	foundEvent := false
+	for i := 0; i < 6; i++ {
+		l, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read SSE event: %v", err)
+		}
+		if strings.Contains(l, `"sse-1"`) {
+			foundEvent = true
+			break
+		}
+	}
+	if !foundEvent {
+		t.Fatal("did not receive live message SSE event")
+	}
+}
+
+func TestCouncilFixesPreserveMetadataSuppressHistoryAndEnforceCORS(t *testing.T) {
+	newTestStore(t)
+	invalidateHTTPCache()
+
+	// 1. EnsureChatExists must never clear unread, archived, starred, or community flags
+	if err := store.UpsertChat(Chat{
+		ID:          "1001@s.whatsapp.net",
+		UnreadCount: 5,
+		IsArchived:  true,
+		IsStarred:   true,
+		IsCommunity: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnsureChatExists("1001@s.whatsapp.net", false); err != nil {
+		t.Fatal(err)
+	}
+	chats, err := store.GetChats()
+	if err != nil || len(chats) != 1 {
+		t.Fatalf("GetChats = %v, %v", chats, err)
+	}
+	if chats[0].UnreadCount != 5 || !chats[0].IsArchived || !chats[0].IsStarred || !chats[0].IsCommunity {
+		t.Fatalf("EnsureChatExists clobbered chat metadata: %+v", chats[0])
+	}
+
+	// 2. History sync insert must not increment unreadCount or emit SSE
+	oldBus := eventBus
+	eventBus = newEventBus()
+	t.Cleanup(func() { eventBus = oldBus })
+	ch, unsub := eventBus.Subscribe()
+	defer unsub()
+
+	if err := store.InsertMessageWithOptions(Message{
+		ID: "hist-1", ChatJID: "1001@s.whatsapp.net", SenderID: "1001@s.whatsapp.net",
+		Text: "old history", Timestamp: "2025-01-01T00:00:00Z", Status: "received",
+	}, InsertMessageOptions{SkipUnreadIncrement: true, SuppressSSE: true}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case frame := <-ch:
+		t.Fatalf("expected no SSE frame for suppressed history insert, got %s", frame.event)
+	default:
+	}
+	chats, _ = store.GetChats()
+	if chats[0].UnreadCount != 5 {
+		t.Fatalf("history insert mutated unreadCount = %d, want 5", chats[0].UnreadCount)
+	}
+
+	// 3. DeleteMessage cleans up failed pending send and restores previous last message
+	_ = store.InsertMessageWithOptions(Message{
+		ID: "pending-fail", ChatJID: "1001@s.whatsapp.net", SenderID: "me",
+		Text: "failed msg", Timestamp: "2026-08-01T00:00:00Z", Status: "pending", IsFromMe: true,
+	}, InsertMessageOptions{SuppressSSE: true})
+	if err := store.DeleteMessage("pending-fail", "1001@s.whatsapp.net"); err != nil {
+		t.Fatal(err)
+	}
+	chats, _ = store.GetChats()
+	if chats[0].LastMessage == nil || chats[0].LastMessage.ID != "hist-1" {
+		t.Fatalf("expected last message restored to hist-1, got %+v", chats[0].LastMessage)
+	}
+
+	// 4. Contacts search matches push_name for saved contacts and escapes LIKE wildcards
+	_ = store.UpsertContact(User{ID: "9@s.whatsapp.net", Name: "Real Name", PushName: "Nick100%"})
+	_ = store.UpsertContact(User{ID: "10@s.whatsapp.net", Name: "Other", PushName: "Nick1000"})
+	page, err := store.GetContactsPage("100%", 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Contacts) != 1 || page.Contacts[0].ID != "9@s.whatsapp.net" {
+		t.Fatalf("wildcard search returned %+v, want only 9@s.whatsapp.net", page.Contacts)
+	}
+
+	// 5. CORS allows local app origins and rejects arbitrary web origins
+	h := withCORS(handleHealth)
+	okReq := httptest.NewRequest(http.MethodGet, "/health", nil)
+	okReq.Header.Set("Origin", "http://localhost:1420")
+	okRec := httptest.NewRecorder()
+	h(okRec, okReq)
+	if okRec.Code != http.StatusOK || okRec.Header().Get("Access-Control-Allow-Origin") != "http://localhost:1420" {
+		t.Fatalf("local origin rejected: status=%d header=%q", okRec.Code, okRec.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	badReq := httptest.NewRequest(http.MethodGet, "/health", nil)
+	badReq.Header.Set("Origin", "https://evil.example.com")
+	badRec := httptest.NewRecorder()
+	h(badRec, badReq)
+	if badRec.Code != http.StatusForbidden {
+		t.Fatalf("evil origin status = %d, want 403", badRec.Code)
+	}
+
+	// 6. EventBus overflow emits resync frame
+	for i := 0; i < 300; i++ {
+		eventBus.Publish("message", map[string]int{"i": i})
+	}
+	gotResync := false
+	for len(ch) > 0 {
+		if (<-ch).event == "resync" {
+			gotResync = true
+		}
+	}
+	if !gotResync {
+		t.Fatal("expected resync frame after subscriber buffer overflow")
 	}
 }

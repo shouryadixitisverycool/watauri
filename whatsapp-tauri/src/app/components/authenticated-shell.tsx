@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, type KeyboardEvent, type PointerEvent } from "react";
+import type { BackendBootstrap } from "../backend";
 import ChatsProvider from "../context/chats-provider";
 import ContactsProvider from "../context/contacts-provider";
 import CurrentChatProvider from "../context/current-chat-provider";
@@ -19,7 +20,11 @@ type ResizeGeometry = {
 
 const CHAT_LIST_WIDTH_KEY = "chat-list-width";
 
-export default function AuthenticatedShell() {
+export default function AuthenticatedShell({
+  initialBootstrap,
+}: {
+  initialBootstrap?: BackendBootstrap | null;
+}) {
   const chatListRef = useRef<HTMLDivElement>(null);
   const resizeRef = useRef<ResizeGeometry | null>(null);
 
@@ -57,11 +62,11 @@ export default function AuthenticatedShell() {
   };
 
   return (
-    <ProfileProvider>
+    <ProfileProvider initialProfile={initialBootstrap?.profile}>
       <TabProvider>
         <ContactsProvider>
-          <ChatsProvider>
-            <CurrentChatProvider>
+          <ChatsProvider initialBootstrap={initialBootstrap}>
+            <CurrentChatProvider initialBootstrap={initialBootstrap}>
               <NewChatProvider>
                 <section className="flex h-full w-full overflow-hidden">
                   <div className="h-full w-20 shrink-0">

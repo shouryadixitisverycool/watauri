@@ -1,11 +1,47 @@
-import { Chat, Message } from "@/app/context/chats-provider";
+import { getBackendCommonGroups, subscribeBackendEvents } from "@/app/backend";
+import { Chat, Message, toChat } from "@/app/context/chats-provider";
 import { Contact } from "@/app/context/contacts-provider";
 import { CurrentChatContactsGroup } from "@/app/context/current-chat-provider";
 import { useChats } from "@/app/hooks/use-chats";
-import { getDisplayNameFromJid } from "@/app/utils";
+import { getDisplayNameFromJid, parseTimestampMs } from "@/app/utils";
 import { XIcon } from "@phosphor-icons/react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Profile from "../profile";
+
+const MAX_COMMON_GROUPS_CACHE = 100;
+const commonGroupsCache = new Map<string, Chat[]>();
+const commonGroupsInFlight = new Map<string, Promise<Chat[]>>();
+
+export function clearCommonGroupsCache() {
+  commonGroupsCache.clear();
+  commonGroupsInFlight.clear();
+}
+
+function loadCommonGroupsDeduped(chatId: string): Promise<Chat[]> {
+  const cached = commonGroupsCache.get(chatId);
+  if (cached) return Promise.resolve(cached);
+  const existing = commonGroupsInFlight.get(chatId);
+  if (existing) return existing;
+  const promise = getBackendCommonGroups(chatId)
+    .then((groups) => {
+      const mapped = groups.map(toChat);
+      if (commonGroupsCache.size >= MAX_COMMON_GROUPS_CACHE && !commonGroupsCache.has(chatId)) {
+        const oldest = commonGroupsCache.keys().next().value;
+        if (oldest !== undefined) commonGroupsCache.delete(oldest);
+      }
+      commonGroupsCache.set(chatId, mapped);
+      return mapped;
+    })
+    .finally(() => {
+      commonGroupsInFlight.delete(chatId);
+    });
+  commonGroupsInFlight.set(chatId, promise);
+  return promise;
+}
+
+export function prefetchCommonGroups(chatId: string) {
+  void loadCommonGroupsDeduped(chatId).catch(() => {});
+}
 
 const durations = ["Off", "1 day", "7 days", "3 months"];
 const mediaFilters = [
@@ -22,8 +58,9 @@ function Icon({ children }: { children: string }) {
 
 function latestMessageTime(chat: Chat) {
   const timestamp = chat.messages.at(-1)?.timestamp;
-  if (typeof timestamp === "number") return timestamp;
-  return timestamp ? Date.parse(timestamp) || 0 : 0;
+  if (timestamp === undefined) return 0;
+  const ms = parseTimestampMs(timestamp);
+  return Number.isNaN(ms) ? 0 : ms;
 }
 
 function orderGroups(groups: Chat[], limit = groups.length) {
@@ -73,31 +110,89 @@ export default function ChatInfoPanel({ chatId, contact, group, messages, userId
   const [showAllMembers, setShowAllMembers] = useState(false);
   const [commonGroupsOpen, setCommonGroupsOpen] = useState(false);
   const [commonGroupSearch, setCommonGroupSearch] = useState("");
-  const [{ all: commonGroups, preview: commonGroupPreview }] = useState(() => {
-    const directContactId = complete.find((chat) => chat.id === chatId && !chat.group)?.contactId;
-    const all = typeof directContactId === "string"
-      ? complete.filter((chat) => chat.group && Array.isArray(chat.contactId) && chat.contactId.includes(directContactId))
-      : [];
-    return { all, preview: orderGroups(all, 5) };
-  });
+  const [commonGroups, setCommonGroups] = useState<Chat[]>(() =>
+    !group ? (commonGroupsCache.get(chatId) ?? []) : []
+  );
   const [orderedCommonGroups, setOrderedCommonGroups] = useState<Chat[] | null>(null);
-  const members = (group ? Object.entries(group.contacts) : [])
-    .map(([id, contact]) => ({
-      contact,
-      id,
-      isSelf: id === userId || contact?.id === userId,
-      name: contact?.displayName || (contact?.phone ? `+${contact.phone}` : getDisplayNameFromJid(id)),
-    }))
-    .sort((a, b) => Number(Boolean(b.contact?.isSaved)) - Number(Boolean(a.contact?.isSaved)) ||
-      Number(b.isSelf) - Number(a.isSelf) ||
-      a.name.localeCompare(b.name));
+
+  useEffect(() => {
+    if (group) return;
+    let active = true;
+    const refresh = () => {
+      loadCommonGroupsDeduped(chatId)
+        .then((mapped) => {
+          if (active) setCommonGroups(mapped);
+        })
+        .catch(() => {});
+    };
+    const cached = commonGroupsCache.get(chatId);
+    if (cached) {
+      setCommonGroups(cached);
+    } else {
+      refresh();
+    }
+    const unsubscribe = subscribeBackendEvents({
+      onChatsUpdated() {
+        commonGroupsCache.delete(chatId);
+        refresh();
+      },
+      onResync() {
+        commonGroupsCache.delete(chatId);
+        refresh();
+      },
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [chatId, group]);
+
+  const commonGroupPreview = useMemo(() => orderGroups(commonGroups, 5), [commonGroups]);
+
+  const members = useMemo(() => {
+    if (!group) return [];
+    const seen = new Set<string>();
+    const unique: { contact: Contact | undefined; id: string; isSelf: boolean; name: string }[] = [];
+    for (const [key, memberContact] of Object.entries(group.contacts)) {
+      const canonicalId = memberContact?.id || key;
+      if (seen.has(canonicalId)) continue;
+      seen.add(canonicalId);
+      unique.push({
+        contact: memberContact,
+        id: canonicalId,
+        isSelf: canonicalId === userId || key === userId,
+        name:
+          memberContact?.displayName ||
+          (memberContact?.phone ? `+${memberContact.phone}` : getDisplayNameFromJid(canonicalId)),
+      });
+    }
+    return unique.sort(
+      (a, b) =>
+        Number(Boolean(b.contact?.isSaved)) - Number(Boolean(a.contact?.isSaved)) ||
+        Number(b.isSelf) - Number(a.isSelf) ||
+        a.name.localeCompare(b.name)
+    );
+  }, [group, userId]);
+
   const search = memberSearch.trim().toLowerCase();
-  const matchingMembers = members.filter(({ contact, id, isSelf, name }) =>
-    [name, id, contact?.phone, contact?.statusMessage, isSelf ? "You" : ""].some((value) => value?.toLowerCase().includes(search))
+  const matchingMembers = useMemo(
+    () =>
+      !search
+        ? members
+        : members.filter(({ contact: memberContact, id, isSelf, name }) =>
+            [name, id, memberContact?.phone, memberContact?.statusMessage, isSelf ? "You" : ""].some(
+              (value) => value?.toLowerCase().includes(search)
+            )
+          ),
+    [members, search]
   );
   const visibleMembers = showAllMembers ? matchingMembers : matchingMembers.slice(0, 5);
-  const media = messages.filter((message) =>
-    message.mediaType || /https?:\/\/\S+/i.test(message.message)
+  const media = useMemo(
+    () =>
+      messages.filter(
+        (message) => message.mediaType || /https?:\/\/\S+/i.test(message.message)
+      ),
+    [messages]
   );
   const mediaCategory = (message: Message) => {
     if (!message.mediaType && /https?:\/\/\S+/i.test(message.message)) return "link";

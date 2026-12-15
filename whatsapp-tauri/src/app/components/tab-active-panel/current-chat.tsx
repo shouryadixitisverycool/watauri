@@ -1,13 +1,12 @@
 import { FormEvent, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowDownIcon } from "@phosphor-icons/react";
-import dayjs from "dayjs";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { Message } from "@/app/context/chats-provider";
 import { CurrentChatContacts } from "@/app/context/current-chat-provider";
 import { useCurrentChat } from "@/app/hooks/use-current-chat";
 import { useChats } from "@/app/hooks/use-chats";
 import { useProfile } from "@/app/hooks/use-profile";
-import { getDisplayNameFromJid } from "@/app/utils";
+import { formatMessageDayLabel, getDisplayNameFromJid, getMessageDayKey } from "@/app/utils";
 import Reaction from "../message/reaction";
 import ChatInfoPanel from "./chat-info-panel";
 import ContactHeader from "./contact-header";
@@ -16,22 +15,8 @@ import MessageReactions from "./message-reactions";
 
 const INITIAL_ITEM_INDEX = 1_000_000;
 
-function messageDay(timestamp: Message["timestamp"]) {
-  return typeof timestamp === "number" ? dayjs.unix(timestamp) : dayjs(timestamp);
-}
-
 function isSameMessageDay(a: Message["timestamp"], b: Message["timestamp"]) {
-  return messageDay(a).format("YYYY-MM-DD") === messageDay(b).format("YYYY-MM-DD");
-}
-
-function formatMessageDay(timestamp: Message["timestamp"]) {
-  const date = messageDay(timestamp);
-  const daysAgo = dayjs().startOf("day").diff(date.startOf("day"), "day");
-
-  if (daysAgo === 0) return "Today";
-  if (daysAgo === 1) return "Yesterday";
-  if (daysAgo > 1 && daysAgo < 7) return date.format("dddd");
-  return date.format("ddd, MMM D");
+  return getMessageDayKey(a) === getMessageDayKey(b);
 }
 
 function DatePill({ timestamp, floating = false }: {
@@ -41,7 +26,7 @@ function DatePill({ timestamp, floating = false }: {
   return (
     <div className={floating ? undefined : "flex w-full justify-center px-4 py-3"}>
       <p className="rounded-full border border-white/10 bg-[#182229]/95 px-2.5 py-1 text-[11px] font-medium text-white/60 shadow-sm backdrop-blur-sm">
-        {formatMessageDay(timestamp)}
+        {formatMessageDayLabel(timestamp)}
       </p>
     </div>
   );
@@ -121,24 +106,24 @@ const MessageRow = memo(function MessageRow({
 });
 
 const MessageList = memo(function MessageList({
-  chatId,
   messages,
   contacts,
   isGroup,
   blueTickEnabled,
   isLoading,
+  isInitialized,
   error,
   hasMoreMessages,
   loadOlderMessages,
   unreadCount,
   scrollToBottomRequest,
 }: {
-  chatId: string;
   messages: Message[];
   contacts?: CurrentChatContacts;
   isGroup: boolean;
   blueTickEnabled: boolean;
   isLoading: boolean;
+  isInitialized: boolean;
   error: string | null;
   hasMoreMessages: boolean;
   loadOlderMessages: () => Promise<void>;
@@ -157,6 +142,7 @@ const MessageList = memo(function MessageList({
   const committedFirstItemIndex = useRef(INITIAL_ITEM_INDEX);
   const positionedAtUnread = useRef(false);
   const virtuosoRef = useRef<VirtuosoHandle>(null);
+
   let firstItemIndex = committedFirstItemIndex.current;
   const oldestUnreadIndex = unreadCount <= messages.length || !hasMoreMessages
     ? Math.max(0, messages.length - unreadCount)
@@ -181,7 +167,7 @@ const MessageList = memo(function MessageList({
   }, [scrollToBottomRequest]);
 
   useLayoutEffect(() => {
-    if (positionedAtUnread.current || unreadCount === 0 || messages.length === 0 || isLoading) return;
+    if (positionedAtUnread.current || unreadCount === 0 || messages.length === 0 || isLoading || !isInitialized) return;
     if (unreadCount > messages.length && hasMoreMessages) {
       void loadOlderMessages();
       return;
@@ -192,7 +178,7 @@ const MessageList = memo(function MessageList({
       index: firstItemIndex + Math.max(0, messages.length - unreadCount),
       align: "center",
     });
-  }, [firstItemIndex, hasMoreMessages, isLoading, loadOlderMessages, messages.length, unreadCount]);
+  }, [firstItemIndex, hasMoreMessages, isInitialized, isLoading, loadOlderMessages, messages.length, unreadCount]);
 
   const toggleReactionMenu = useCallback((messageId: string) => {
     setActiveReactionId((current) => current === messageId ? null : messageId);
@@ -220,7 +206,6 @@ const MessageList = memo(function MessageList({
       </div>
       <Virtuoso
         ref={virtuosoRef}
-        key={chatId}
         className="h-full w-full"
         data={messages}
         firstItemIndex={firstItemIndex}
@@ -228,7 +213,7 @@ const MessageList = memo(function MessageList({
         alignToBottom
         followOutput={(isAtBottom) => isAtBottom ? "auto" : false}
         atBottomStateChange={setIsAtBottom}
-        increaseViewportBy={{ top: 0, bottom: 200 }}
+        increaseViewportBy={{ top: 200, bottom: 200 }}
         computeItemKey={(_index, message) => message.id}
         isScrolling={setIsScrolling}
         rangeChanged={({ startIndex }) => {
@@ -599,6 +584,7 @@ export default function CurrentChat() {
     group,
     messages,
     isLoading,
+    isInitialized,
     error,
     hasMoreMessages,
     unreadCount,
@@ -607,6 +593,8 @@ export default function CurrentChat() {
   } = useCurrentChat();
   const { chats: { complete } } = useChats();
   const { profile: { blueTickEnabled, id: userId } } = useProfile();
+  const handleToggleInfo = useCallback(() => setInfoOpen((open) => !open), []);
+  const handleSent = useCallback(() => setScrollToBottomRequest((request) => request + 1), []);
   if (!chatId) {
     return (
       <section className="flex h-full w-full items-center justify-center bg-[#1d1f1f] text-white">
@@ -620,18 +608,18 @@ export default function CurrentChat() {
     <section className="flex h-full min-h-0 w-full flex-col overflow-hidden">
       <ContactHeader
         infoOpen={infoOpen}
-        onToggleInfo={() => setInfoOpen((open) => !open)}
+        onToggleInfo={handleToggleInfo}
       />
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <div className="relative flex min-h-0 min-w-0 flex-1 flex-col items-center justify-end bg-[#161717] bg-[url('/background.webp')] bg-repeat">
           <MessageList
             key={chatId}
-            chatId={chatId}
             messages={messages}
             contacts={group?.contacts}
             isGroup={Boolean(group)}
             blueTickEnabled={blueTickEnabled}
             isLoading={isLoading}
+            isInitialized={isInitialized}
             error={error}
             hasMoreMessages={hasMoreMessages}
             loadOlderMessages={loadOlderMessages}
@@ -646,7 +634,7 @@ export default function CurrentChat() {
             <Composer
               chatId={chatId}
               sendMessage={sendMessage}
-              onSent={() => setScrollToBottomRequest((request) => request + 1)}
+              onSent={handleSent}
             />
           )}
         </div>

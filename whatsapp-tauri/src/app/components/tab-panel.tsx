@@ -1,8 +1,6 @@
-import dynamic from "next/dynamic";
 import { useNewChat } from "../hooks/use-new-chat";
+import NewChatWindow from "./new-chat";
 import TabPanelSwitcher from "./tab-panel/index";
-
-const NewChatWindow = dynamic(() => import("./new-chat"), { ssr: false });
 
 export default function TabPanel() {
   const { isNewChatWindowOpen } = useNewChat();

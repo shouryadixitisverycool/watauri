@@ -1,6 +1,8 @@
+import dynamic from "next/dynamic";
 import { useTab } from "@/app/hooks/use-tab";
 import Chats from "./chats";
-import Settings from "./settings";
+
+const Settings = dynamic(() => import("./settings"), { ssr: false });
 
 export default function TabPanelSwitcher() {
   const { selectedTab } = useTab();

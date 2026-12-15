@@ -1,5 +1,5 @@
-import { createContext, PropsWithChildren, useEffect, useState } from "react";
-import { getBackendProfile } from "../backend";
+import { createContext, PropsWithChildren, useCallback, useEffect, useMemo, useState } from "react";
+import { BackendProfile, getBackendProfile } from "../backend";
 
 export type Profile = {
   id: string;
@@ -28,49 +28,77 @@ const FALLBACK_PROFILE: Profile = {
   avatarUrl: "",
 };
 
-const FALLBACK = {
-  profile: FALLBACK_PROFILE,
-  isLoading: false,
-};
+function readInitialReceipts(): boolean {
+  if (typeof window === "undefined") return true;
+  const stored = localStorage.getItem(READ_RECEIPTS_KEY);
+  return stored === null ? true : stored === "true";
+}
 
-export default function ProfileProvider({ children }: PropsWithChildren) {
-  const [value, setValue] = useState({ ...FALLBACK, isLoading: true });
+export default function ProfileProvider({
+  children,
+  initialProfile,
+}: PropsWithChildren<{ initialProfile?: BackendProfile }>) {
+  const [value, setValue] = useState(() => ({
+    profile: {
+      ...FALLBACK_PROFILE,
+      id: initialProfile?.id || FALLBACK_PROFILE.id,
+      name: initialProfile?.pushName || FALLBACK_PROFILE.name,
+      readReceiptsEnabled: readInitialReceipts(),
+    },
+    isLoading: !initialProfile,
+  }));
 
-  const setReadReceiptsEnabled = (enabled: boolean) => {
+  const setReadReceiptsEnabled = useCallback((enabled: boolean) => {
     localStorage.setItem(READ_RECEIPTS_KEY, String(enabled));
     setValue((current) => ({
       ...current,
       profile: { ...current.profile, readReceiptsEnabled: enabled },
     }));
-  };
+  }, []);
 
   useEffect(() => {
-    const stored = localStorage.getItem(READ_RECEIPTS_KEY);
-    if (stored !== null) {
-      setValue((current) => ({
-        ...current,
-        profile: { ...current.profile, readReceiptsEnabled: stored === "true" },
-      }));
+    if (initialProfile) {
+      setValue((current) => {
+        const nextId = initialProfile.id || FALLBACK_PROFILE.id;
+        const nextName = initialProfile.pushName || FALLBACK_PROFILE.name;
+        if (current.profile.id === nextId && current.profile.name === nextName && !current.isLoading) {
+          return current;
+        }
+        return {
+          profile: { ...current.profile, id: nextId, name: nextName },
+          isLoading: false,
+        };
+      });
+      return;
     }
 
     const controller = new AbortController();
     getBackendProfile(controller.signal)
-      .then(({ id, pushName }) => setValue((current) => ({
-        profile: {
-          ...current.profile,
-          id: id || FALLBACK_PROFILE.id,
-          name: pushName || FALLBACK_PROFILE.name,
-        },
-        isLoading: false,
-      })))
+      .then(({ id, pushName }) =>
+        setValue((current) => ({
+          profile: {
+            ...current.profile,
+            id: id || FALLBACK_PROFILE.id,
+            name: pushName || FALLBACK_PROFILE.name,
+          },
+          isLoading: false,
+        }))
+      )
       .catch(() => {
-        if (!controller.signal.aborted) setValue((current) => ({ ...current, isLoading: false }));
+        if (!controller.signal.aborted) {
+          setValue((current) => ({ ...current, isLoading: false }));
+        }
       });
     return () => controller.abort();
-  }, []);
+  }, [initialProfile]);
+
+  const contextValue = useMemo(
+    () => ({ ...value, setReadReceiptsEnabled }),
+    [value, setReadReceiptsEnabled]
+  );
 
   return (
-    <ProfileContext.Provider value={{ ...value, setReadReceiptsEnabled }}>
+    <ProfileContext.Provider value={contextValue}>
       {children}
     </ProfileContext.Provider>
   );

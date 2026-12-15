@@ -1,4 +1,5 @@
 import { useCurrentChat } from "@/app/hooks/use-current-chat";
+import { prefetchCommonGroups } from "./chat-info-panel";
 import Profile from "../profile";
 import {
   CaretDownIcon,
@@ -12,7 +13,7 @@ export default function ContactHeader({ infoOpen, onToggleInfo }: {
   infoOpen: boolean;
   onToggleInfo: () => void;
 }) {
-  const { contact, group } = useCurrentChat();
+  const { chatId, contact, group } = useCurrentChat();
 
   const renderContactStatus = () => {
     return (
@@ -35,6 +36,9 @@ export default function ContactHeader({ infoOpen, onToggleInfo }: {
           aria-label={infoOpen ? `Close ${group ? "group" : "contact"} info` : `Open ${group ? "group" : "contact"} info`}
           aria-pressed={infoOpen}
           className={`flex cursor-pointer rounded-full p-2 transition-colors focus-visible:outline-2 focus-visible:outline-emerald-400 ${infoOpen ? "text-emerald-400" : "text-white hover:text-white/70"}`}
+          onPointerEnter={() => {
+            if (chatId && !group) prefetchCommonGroups(chatId);
+          }}
           onClick={onToggleInfo}
           type="button"
         >

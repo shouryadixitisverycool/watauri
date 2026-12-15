@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Message } from "@/app/context/chats-provider";
 import { formatTime } from "@/app/utils";
 import MessageStatusIcon from "../message-status-icon";
@@ -19,6 +20,7 @@ const supportedTlds = new Set([
 const messageUrlPattern = /(\bhttps?:\/\/[^\s<]+[^\s<.,:;"')\]}]|(?<![@\w.-])\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?::\d{1,5})?(?:[/?#][^\s<]*[^\s<.,:;"')\]}])?)/gi;
 
 export function splitMessageText(message: string) {
+  if (!message.includes(".") && !message.includes("://")) return [message];
   return message.split(messageUrlPattern);
 }
 
@@ -34,7 +36,7 @@ function getContactColor(contactId: string) {
   return senderColors[hash % senderColors.length];
 }
 
-export default function ChatMessage({
+const ChatMessage = memo(function ChatMessage({
   message,
   isGroup,
   senderName,
@@ -111,4 +113,6 @@ export default function ChatMessage({
       {bubble}
     </div>
   );
-}
+});
+
+export default ChatMessage;

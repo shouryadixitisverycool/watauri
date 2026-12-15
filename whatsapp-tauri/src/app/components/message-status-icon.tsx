@@ -1,6 +1,7 @@
+import { memo } from "react";
 import { CheckIcon, ChecksIcon, WarningCircleIcon } from "@phosphor-icons/react";
 
-export default function MessageStatusIcon({
+const MessageStatusIcon = memo(function MessageStatusIcon({
   isSentFromUser,
   read,
   delivered,
@@ -36,4 +37,6 @@ export default function MessageStatusIcon({
         ? <CheckIcon aria-hidden className={`${size} text-white/40`} />
         : <WarningCircleIcon aria-hidden className={`${size} text-white/40`} />;
   return <span aria-label={label} role="img">{icon}</span>;
-}
+});
+
+export default MessageStatusIcon;
